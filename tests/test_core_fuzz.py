@@ -1,0 +1,243 @@
+"""Seeded mutation fuzzing of every parser.
+
+Each parser must either return well-formed patches or raise ParseError; any other
+exception (IndexError, struct.error, UnicodeDecodeError, RecursionError, ...) fails.
+"""
+
+from __future__ import annotations
+
+import collections
+import json
+import random
+
+import pytest
+
+from patch_ledger.core.errors import ParseError
+from patch_ledger.core.formats import DIF, FORMATS, IPS, IPS32, JSON, X64DBG
+from patch_ledger.core.models import UNMAPPED, Patch
+
+ITERATIONS = 2500
+SEEDS = {"ips": 0x1950, "ips32": 0x3232, "dif": 0xD1F, "json": 0x7505, "x64dbg": 0x1337}
+INTERESTING = [0x00, 0xFF, 0x7F, 0x80, 0x45, 0x4F, 0x46, 0x0A, 0x0D, 0x3A, 0x3E, 0x2D, 0x22, 0x7B, 0x5B, 0x30, 0x39]
+
+
+def _random_patches(rng: random.Random, count: int, *, va: bool) -> list[Patch]:
+    patches = []
+    position = rng.randrange(0, 0x800)
+    for _ in range(count):
+        size = rng.randrange(1, 48)
+        if rng.random() < 0.3:
+            patched = bytes([rng.getrandbits(8)]) * size
+        else:
+            patched = bytes(rng.getrandbits(8) for _ in range(size))
+        original = bytes(byte ^ 0xFF for byte in patched)
+        if va:
+            patches.append(Patch(0x400000 + position, UNMAPPED, original, patched))
+        else:
+            patches.append(Patch(UNMAPPED, position, original, patched))
+        position += size + rng.randrange(1, 300)
+    return patches
+
+
+def _fixtures(name: str, rng: random.Random) -> list[bytes]:
+    fixtures = []
+    for _ in range(8):
+        count = rng.randrange(1, 7)
+        if name == "ips":
+            fixtures.append(IPS.dumps(_random_patches(rng, count, va=False)))
+        elif name == "ips32":
+            patches = [p.copy(file_offset=p.file_offset + 0x01000000) for p in _random_patches(rng, count, va=False)]
+            fixtures.append(IPS32.dumps(patches))
+        elif name == "dif":
+            fixtures.append(DIF.dumps(_random_patches(rng, count, va=False), filename="fuzz.bin"))
+        elif name == "json":
+            patches = _random_patches(rng, count, va=False) + _random_patches(rng, 2, va=True)
+            patches[0] = patches[0].copy(group="grp", note="note ☃", enabled=False)
+            fixtures.append(JSON.dumps(patches))
+        else:
+            fixtures.append(X64DBG.dumps(_random_patches(rng, count, va=True), module="fuzz.exe", image_base=0x400000))
+    return fixtures
+
+
+def _parse(name: str, data: bytes) -> bool:
+    """True when the input parsed, False when it was rejected with ParseError."""
+    try:
+        if name == "x64dbg":
+            result = X64DBG.loads(data, image_base=0x400000)
+        else:
+            result = FORMATS[name].loads(data)
+    except ParseError:
+        return False
+    assert isinstance(result, list)
+    for patch in result:
+        assert isinstance(patch, Patch)
+        assert patch.size >= 1
+        assert patch.addr != UNMAPPED or patch.file_offset != UNMAPPED
+        assert not patch.original or len(patch.original) == patch.size
+    return True
+
+
+# ------------------------------------------------------------------ mutators
+
+
+def truncate(rng, data, name):
+    return data[: rng.randrange(0, len(data))]
+
+
+def bit_flips(rng, data, name):
+    buffer = bytearray(data)
+    for _ in range(rng.randrange(1, 9)):
+        index = rng.randrange(len(buffer))
+        buffer[index] ^= 1 << rng.randrange(8)
+    return bytes(buffer)
+
+
+def byte_set(rng, data, name):
+    buffer = bytearray(data)
+    for _ in range(rng.randrange(1, 4)):
+        value = rng.choice(INTERESTING) if rng.random() < 0.6 else rng.getrandbits(8)
+        buffer[rng.randrange(len(buffer))] = value
+    return bytes(buffer)
+
+
+def insert(rng, data, name):
+    index = rng.randrange(len(data) + 1)
+    return data[:index] + bytes(rng.getrandbits(8) for _ in range(rng.randrange(1, 17))) + data[index:]
+
+
+def delete(rng, data, name):
+    start = rng.randrange(len(data))
+    return data[:start] + data[start + rng.randrange(1, 33) :]
+
+
+def duplicate(rng, data, name):
+    start = rng.randrange(len(data))
+    piece = data[start : start + rng.randrange(1, 64)]
+    index = rng.randrange(len(data) + 1)
+    return data[:index] + piece * rng.randrange(1, 4) + data[index:]
+
+
+def append_garbage(rng, data, name):
+    return data + bytes(rng.getrandbits(8) for _ in range(rng.randrange(1, 9)))
+
+
+def _ips_records(data: bytes, offset_size: int, eof: bytes) -> list[tuple[int, int]]:
+    """(record position, size) for every record of a valid encoding."""
+    records = []
+    position = 5
+    while data[position : position + offset_size] != eof:
+        size = int.from_bytes(data[position + offset_size : position + offset_size + 2], "big")
+        records.append((position, size))
+        position += offset_size + 2 + (size if size else 3)
+    return records
+
+
+def inflate(rng, data, name):
+    """Format-aware corruption of length/offset fields."""
+    if name in ("ips", "ips32"):
+        offset_size = 3 if name == "ips" else 4
+        records = _ips_records(data, offset_size, b"EOF" if name == "ips" else b"EEOF")
+        if not records:
+            return data + b"\xff\xff"
+        position, size = rng.choice(records)
+        buffer = bytearray(data)
+        choice = rng.randrange(4)
+        if choice == 0:  # inflate the size field
+            buffer[position + offset_size : position + offset_size + 2] = rng.choice(
+                (b"\xff\xff", (len(data)).to_bytes(2, "big"), b"\x80\x00")
+            )
+        elif choice == 1 and size == 0:  # inflate or zero an RLE run length
+            buffer[position + offset_size + 2 : position + offset_size + 4] = rng.choice((b"\xff\xff", b"\x00\x00"))
+        elif choice == 2:  # maximal offset
+            buffer[position : position + offset_size] = b"\xff" * offset_size
+        else:  # turn a literal record into an RLE header (or the reverse)
+            buffer[position + offset_size : position + offset_size + 2] = b"\x00\x00" if size else b"\x00\x05"
+        return bytes(buffer)
+    text = data.decode("utf-8")
+    if name == "json":
+        document = json.loads(text)
+        entry = rng.choice(document["patches"])
+        choice = rng.randrange(7)
+        if choice == 0:
+            entry["addr"] = rng.choice((2**70, -5, "16", None, True, 1.5, [], {}))
+        elif choice == 1:
+            entry["patched"] = rng.choice(("f" * 7, "", "zz", 5, None, "00" * 70000))
+        elif choice == 2:
+            entry["original"] = entry["patched"] + "00"
+        elif choice == 3:
+            document["version"] = rng.choice((0, 2, 99, "1", None, True))
+        elif choice == 4:
+            del entry[rng.choice(sorted(entry))]
+        elif choice == 5:
+            document["patches"] = [document["patches"]] * rng.randrange(1, 3)
+        else:
+            entry["id"] = rng.choice(("", "bad id", "x" * 100, 7, document["patches"][0].get("id", "a")))
+        return json.dumps(document).encode("utf-8")
+    lines = text.splitlines()
+    first_record = 3 if name == "dif" else 1
+    index = rng.randrange(first_record, len(lines)) if len(lines) > first_record else len(lines) - 1
+    line = lines[index]
+    choice = rng.randrange(5)
+    if choice == 0:
+        lines[index] = rng.choice(("F" * 16, "1" * 17, "0x" + "F" * 16)) + line[line.index(":") :] if ":" in line else line
+    elif choice == 1:
+        lines[index] = line.replace(line[-2:], rng.choice(("FFF", "G0", "")))
+    elif choice == 2:
+        lines.insert(index, line)  # duplicate a record
+    elif choice == 3:
+        lines[index:index] = [line] * rng.randrange(2, 50)
+    else:
+        lines[0] = rng.choice((">", "", "This diff", ">" + "m" * 5000))
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+MUTATORS = [truncate, bit_flips, byte_set, insert, delete, duplicate, append_garbage, inflate]
+
+
+@pytest.mark.parametrize("name", sorted(SEEDS))
+def test_mutated_inputs_raise_only_parse_error(name):
+    rng = random.Random(SEEDS[name])
+    fixtures = _fixtures(name, rng)
+    assert all(_parse(name, fixture) for fixture in fixtures)
+    outcomes: collections.Counter[tuple[str, bool]] = collections.Counter()
+    for _ in range(ITERATIONS):
+        mutator = rng.choice(MUTATORS)
+        data = mutator(rng, rng.choice(fixtures), name)
+        outcomes[mutator.__name__, _parse(name, data)] += 1
+    assert sum(outcomes.values()) == ITERATIONS >= 2000
+    rejected = sum(count for (_, accepted), count in outcomes.items() if not accepted)
+    assert rejected > ITERATIONS // 10  # the mutations really exercise the error paths
+    assert {mutator for mutator, _ in outcomes} == {m.__name__ for m in MUTATORS}
+
+
+@pytest.mark.parametrize("name", ["ips", "ips32"])
+def test_every_truncation_of_binary_encodings_is_rejected(name):
+    fmt = FORMATS[name]
+    for fixture in _fixtures(name, random.Random(SEEDS[name] + 1)):
+        for cut in range(len(fixture)):
+            with pytest.raises(ParseError):
+                fmt.loads(fixture[:cut])
+
+
+def test_every_truncation_of_json_is_rejected():
+    for fixture in _fixtures("json", random.Random(SEEDS["json"] + 1)):
+        assert fixture.endswith(b"}\n")
+        for cut in range(len(fixture) - 1):
+            with pytest.raises(ParseError):
+                JSON.loads(fixture[:cut])
+
+
+@pytest.mark.parametrize("name", ["dif", "x64dbg"])
+def test_every_truncation_of_text_encodings_parses_or_fails_cleanly(name):
+    for fixture in _fixtures(name, random.Random(SEEDS[name] + 1)):
+        for cut in range(len(fixture)):
+            _parse(name, fixture[:cut])
+
+
+@pytest.mark.parametrize("name", sorted(SEEDS))
+def test_random_garbage(name):
+    rng = random.Random(SEEDS[name] + 2)
+    prefixes = [b"", b"PATCH", b"IPS32", b"This difference file\n", b">m.exe\n", b'{"version": 1, "patches": ']
+    for _ in range(2000):
+        garbage = bytes(rng.getrandbits(8) for _ in range(rng.randrange(0, 120)))
+        _parse(name, rng.choice(prefixes) + garbage)

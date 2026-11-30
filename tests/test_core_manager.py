@@ -1,0 +1,615 @@
+from __future__ import annotations
+
+import random
+
+import pytest
+
+from patch_ledger.core.errors import LedgerError, ParseError, UnknownPatchError
+from patch_ledger.core.manager import PatchManager, ReconcileResult, detect_conflicts
+from patch_ledger.core.models import UNMAPPED, Patch, Segment, WriteOp
+
+
+class Memory:
+    """Identity-mapped byte store that applies WriteOps the way the adapter does."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data = bytearray(data)
+
+    @staticmethod
+    def _location(addr: int, file_offset: int) -> int:
+        return addr if addr != UNMAPPED else file_offset
+
+    def apply(self, ops: list[WriteOp]) -> None:
+        for op in ops:
+            start = self._location(op.addr, op.file_offset)
+            self.data[start : start + len(op.data)] = op.data
+
+    def read(self, patch: Patch) -> bytes:
+        start = self._location(patch.addr, patch.file_offset)
+        return bytes(self.data[start : start + patch.size])
+
+    def record(self, manager: PatchManager, start: int, patched: bytes, **kwargs) -> Patch:
+        original = bytes(self.data[start : start + len(patched)])
+        patch = Patch(start, start, original, patched, **kwargs)
+        self.apply(manager.add(patch))
+        return patch
+
+    def __getitem__(self, item):
+        return bytes(self.data[item])
+
+
+def assert_consistent(manager: PatchManager, memory: Memory, initial: bytes) -> None:
+    expected = bytearray(initial)
+    manager.overlay(expected)
+    assert memory.data == expected
+    for patch in manager:
+        assert manager.effective_bytes(patch.patch_id) == memory.read(patch)
+    result = manager.reconcile(memory.read)
+    assert not result.changed and not result.drifted and not result.unreadable
+
+
+# ------------------------------------------------------------------ basics
+
+
+def test_add_returns_the_write_for_enabled_patches():
+    manager = PatchManager()
+    patch = Patch(0x10, 0x10, b"\x00", b"\x01")
+    assert manager.add(patch) == [WriteOp(0x10, 0x10, b"\x01", patch.patch_id)]
+    disabled = Patch(0x20, 0x20, b"\x00", b"\x02", enabled=False)
+    assert manager.add(disabled) == []
+    assert len(manager) == 2 and list(manager) == [patch, disabled]
+    assert patch.patch_id in manager and patch in manager
+    assert patch.copy() not in manager  # same id, different object
+    assert 5 not in manager
+
+
+def test_duplicate_ids():
+    patch = Patch(1, 1, b"\x00", b"\x01")
+    manager = PatchManager([patch])
+    with pytest.raises(LedgerError):
+        manager.add(patch.copy())
+    other = Patch(2, 2, b"\x00", b"\x02")
+    with pytest.raises(LedgerError):
+        manager.add_many([other, patch.copy(addr=3, file_offset=3)])
+    assert len(manager) == 1  # add_many is atomic
+    (op,) = manager.add(patch.copy(addr=9, file_offset=9), renumber=True)
+    assert op.patch_id != patch.patch_id and len(manager) == 2
+    with pytest.raises(LedgerError):
+        PatchManager([patch, patch.copy()])
+    with pytest.raises(TypeError):
+        PatchManager([object()])  # type: ignore[list-item]
+    with pytest.raises(TypeError):
+        manager.add("patch")  # type: ignore[arg-type]
+
+
+def test_unknown_ids():
+    manager = PatchManager()
+    for call in (
+        lambda: manager.get("nope"),
+        lambda: manager.toggle("nope"),
+        lambda: manager.revert("nope"),
+        lambda: manager.remove("nope"),
+        lambda: manager.set_enabled("nope", True),
+        lambda: manager.index_of("nope"),
+        lambda: manager.get(["unhashable"]),
+    ):
+        with pytest.raises(UnknownPatchError) as excinfo:
+            call()
+        assert isinstance(excinfo.value, KeyError) and isinstance(excinfo.value, LedgerError)
+        assert "no patch with id" in str(excinfo.value)
+    assert str(UnknownPatchError()) == "unknown patch"
+
+
+def test_toggle_round_trip():
+    memory = Memory(b"\x74\x05\x00\x00")
+    manager = PatchManager()
+    patch = memory.record(manager, 0, b"\xeb\x05")
+    assert memory[0:2] == b"\xeb\x05"
+    ops = manager.toggle(patch.patch_id)
+    assert ops == [WriteOp(0, 0, b"\x74\x05", patch.patch_id)] and not patch.enabled
+    memory.apply(ops)
+    assert memory[0:2] == b"\x74\x05"
+    memory.apply(manager.toggle(patch.patch_id))
+    assert memory[0:2] == b"\xeb\x05" and patch.enabled
+
+
+def test_disable_without_original_fails_without_changes():
+    manager = PatchManager([Patch(UNMAPPED, 5, b"", b"\x90")])
+    (patch,) = manager
+    with pytest.raises(LedgerError, match="original bytes are unknown"):
+        manager.toggle(patch.patch_id)
+    assert patch.enabled
+    with pytest.raises(LedgerError):
+        manager.revert(patch.patch_id)
+    assert len(manager) == 1
+
+
+def test_set_enabled():
+    manager = PatchManager([Patch(1, 1, b"\x00", b"\x01")])
+    (patch,) = manager
+    assert manager.set_enabled(patch.patch_id, True) == []
+    assert manager.set_enabled(patch.patch_id, False)[0].data == b"\x00"
+    with pytest.raises(TypeError):
+        manager.set_enabled(patch.patch_id, 1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        manager.set_all("yes")  # type: ignore[arg-type]
+
+
+def test_toggle_group_semantics():
+    memory = Memory(bytes(32))
+    manager = PatchManager()
+    first = memory.record(manager, 0, b"\x01", group="g")
+    second = memory.record(manager, 4, b"\x02", group="g")
+    other = memory.record(manager, 8, b"\x03", group="h")
+    loose = memory.record(manager, 12, b"\x04")
+    memory.apply(manager.toggle(first.patch_id))  # g is now mixed
+    memory.apply(manager.toggle_group("g"))  # mixed -> all enabled
+    assert first.enabled and second.enabled
+    memory.apply(manager.toggle_group("g"))  # all enabled -> all disabled
+    assert not first.enabled and not second.enabled and other.enabled
+    assert memory[0:13] == bytes(8) + b"\x03" + bytes(3) + b"\x04"
+    memory.apply(manager.toggle_group(""))  # the ungrouped patches
+    assert not loose.enabled
+    memory.apply(manager.set_group_enabled("g", True))
+    assert first.enabled and second.enabled
+    with pytest.raises(LedgerError):
+        manager.toggle_group("missing")
+    assert manager.groups == {"g": [first.patch_id, second.patch_id], "h": [other.patch_id]}
+    assert manager.group_members("") == [loose]
+
+
+def test_toggle_all_and_set_all():
+    memory = Memory(bytes(16))
+    manager = PatchManager()
+    assert manager.toggle_all() == []
+    patches = [memory.record(manager, offset, b"\xff") for offset in (0, 2, 4)]
+    memory.apply(manager.toggle(patches[0].patch_id))
+    memory.apply(manager.toggle_all())  # not everything enabled -> enable all
+    assert all(p.enabled for p in patches)
+    memory.apply(manager.toggle_all())
+    assert not any(p.enabled for p in patches) and memory.data == bytes(16)
+    memory.apply(manager.set_all(True))
+    assert memory[0:6] == b"\xff\x00\xff\x00\xff\x00"
+    assert manager.set_all(True) == []
+    assert manager.enabled_patches() == patches
+
+
+def test_revert_restores_and_removes():
+    memory = Memory(b"\x10\x20\x30\x40")
+    manager = PatchManager()
+    patch = memory.record(manager, 1, b"\xaa\xbb")
+    memory.apply(manager.revert(patch.patch_id))
+    assert memory.data == b"\x10\x20\x30\x40" and len(manager) == 0
+    disabled = memory.record(manager, 0, b"\x99")
+    memory.apply(manager.toggle(disabled.patch_id))
+    assert manager.revert(disabled.patch_id) == [] and len(manager) == 0
+
+
+def test_revert_group_and_revert_all():
+    initial = bytes(range(32))
+    memory = Memory(initial)
+    manager = PatchManager()
+    memory.record(manager, 0, b"\xff\xff", group="a")
+    memory.record(manager, 1, b"\xee\xee", group="a")
+    kept = memory.record(manager, 10, b"\xdd", group="b")
+    memory.apply(manager.revert_group("a"))
+    assert list(manager) == [kept]
+    assert memory[0:4] == initial[0:4]
+    with pytest.raises(LedgerError):
+        manager.revert_group("a")
+    memory.record(manager, 20, b"\xcc\xcc")
+    memory.apply(manager.revert_all())
+    assert memory.data == initial and len(manager) == 0
+
+
+def test_remove_forgets_without_writing():
+    memory = Memory(bytes(4))
+    manager = PatchManager()
+    patch = memory.record(manager, 0, b"\x01")
+    assert manager.remove(patch.patch_id) is patch
+    assert memory[0:1] == b"\x01" and len(manager) == 0
+    unknown = Patch(UNMAPPED, 0, b"", b"\x02")
+    above = Patch(UNMAPPED, 0, b"\x02", b"\x03")
+    manager.add_many([unknown, above])
+    manager.remove(unknown.patch_id)  # nothing to hand over
+    assert above.original == b"\x02" and list(manager) == [above]
+
+
+def test_unknown_original_error_names_the_address():
+    manager = PatchManager([Patch(0x401000, UNMAPPED, b"", b"\x90")])
+    (patch,) = manager
+    with pytest.raises(LedgerError, match="0x401000"):
+        manager.toggle(patch.patch_id)
+
+
+# ----------------------------------------------------------- overlapping
+
+
+def test_overlapping_layers():
+    initial = bytes(12)
+    memory = Memory(initial)
+    manager = PatchManager()
+    bottom = memory.record(manager, 0, b"\x11" * 8)
+    top = memory.record(manager, 4, b"\x22" * 8)
+    assert top.original == b"\x11" * 4 + bytes(4)
+    assert memory.data == b"\x11" * 4 + b"\x22" * 8
+    ops = manager.toggle(bottom.patch_id)  # the top layer keeps covering [4, 8)
+    assert ops == [WriteOp(0, 0, bytes(4) + b"\x22" * 4, bottom.patch_id)]
+    memory.apply(ops)
+    assert_consistent(manager, memory, initial)
+    memory.apply(manager.toggle(top.patch_id))  # nothing enabled: the true originals return
+    assert memory.data == initial
+    assert_consistent(manager, memory, initial)
+    memory.apply(manager.toggle(bottom.patch_id))
+    assert memory.data == b"\x11" * 8 + bytes(4)
+    assert_consistent(manager, memory, initial)
+    assert manager.detect_conflicts() == [(bottom, top)]
+
+
+def test_revert_of_the_bottom_layer_hands_over_the_base():
+    initial = bytes(12)
+    memory = Memory(initial)
+    manager = PatchManager()
+    bottom = memory.record(manager, 0, b"\x11" * 8)
+    top = memory.record(manager, 4, b"\x22" * 8)
+    memory.apply(manager.revert(bottom.patch_id))
+    assert top.original == bytes(8)
+    assert memory.data == bytes(4) + b"\x22" * 8
+    memory.apply(manager.toggle(top.patch_id))
+    assert memory.data == initial
+
+
+def test_forget_hands_original_bytes_to_later_layers():
+    memory = Memory(bytes(6))
+    manager = PatchManager()
+    bottom = memory.record(manager, 0, b"\x11\x11\x11")
+    top = memory.record(manager, 1, b"\x22\x22\x22")
+    assert top.original == b"\x11\x11\x00"
+    manager.remove(bottom.patch_id)
+    assert top.original == b"\x00\x00\x00"
+    memory.apply(manager.toggle(top.patch_id))
+    assert memory.data == b"\x11" + bytes(5)  # the forgotten patch's own byte stays
+
+
+def test_forget_fills_a_contained_layer_without_original():
+    manager = PatchManager()
+    outer = Patch(0, 0, b"\x00" * 4, b"\x11" * 4)
+    inner = Patch(1, 1, b"", b"\x22\x22")
+    manager.add_many([outer, inner])
+    manager.remove(outer.patch_id)
+    assert inner.original == b"\x00\x00"
+    partial = Patch(10, 10, b"\x00\x00", b"\x11\x11")
+    straddling = Patch(11, 11, b"", b"\x33\x33")
+    manager.add_many([partial, straddling])
+    manager.remove(partial.patch_id)
+    assert straddling.original == b""  # only partly covered: cannot be completed
+
+
+def test_earlier_layer_without_original_means_unknown_base():
+    manager = PatchManager()
+    unknown = Patch(UNMAPPED, 0, b"", b"\x11\x11")
+    known = Patch(UNMAPPED, 0, b"\x11\x11", b"\x22\x22")
+    manager.add_many([unknown, known])
+    with pytest.raises(LedgerError):
+        manager.set_all(False)
+    assert unknown.enabled and known.enabled
+    ops = manager.toggle(known.patch_id)  # the unknown layer still covers these bytes
+    assert ops[0].data == b"\x11\x11"
+
+
+def test_va_only_patches_layer_by_address():
+    manager = PatchManager()
+    first = Patch(0x500, UNMAPPED, b"\x00\x00", b"\x01\x01")
+    second = Patch(0x501, UNMAPPED, b"\x01\x00", b"\x02\x02")
+    manager.add_many([first, second])
+    (op,) = manager.toggle(second.patch_id)
+    assert (op.addr, op.file_offset, op.data) == (0x501, UNMAPPED, b"\x01\x00")
+
+
+def test_random_state_machine():
+    rng = random.Random(0x5747E)
+    for _ in range(60):
+        initial = bytes(rng.getrandbits(8) for _ in range(256))
+        memory = Memory(initial)
+        manager = PatchManager()
+        for _ in range(60):
+            action = rng.random()
+            patches = list(manager)
+            if action < 0.35 or not patches:
+                start = rng.randrange(0, 250)
+                size = rng.randrange(1, min(24, 256 - start) + 1)
+                patched = bytes(rng.getrandbits(8) for _ in range(size))
+                memory.record(manager, start, patched, group=rng.choice(("", "a", "b")))
+            elif action < 0.6:
+                memory.apply(manager.toggle(rng.choice(patches).patch_id))
+            elif action < 0.7:
+                group = rng.choice(("", "a", "b"))
+                if manager.group_members(group):
+                    memory.apply(manager.toggle_group(group))
+            elif action < 0.78:
+                memory.apply(manager.toggle_all())
+            elif action < 0.86:
+                memory.apply(manager.set_all(rng.random() < 0.5))
+            elif action < 0.96:
+                memory.apply(manager.revert(rng.choice(patches).patch_id))
+            else:
+                group = rng.choice(("a", "b"))
+                if manager.group_members(group):
+                    memory.apply(manager.revert_group(group))
+            assert_consistent(manager, memory, initial)
+        memory.apply(manager.revert_all())
+        assert memory.data == initial
+
+
+# --------------------------------------------------------------- reconcile
+
+
+def test_reconcile_singletons():
+    memory = Memory(bytes(16))
+    manager = PatchManager()
+    patch = memory.record(manager, 0, b"\xaa\xbb")
+    memory.data[0:2] = b"\x00\x00"  # e.g. an undo outside the ledger
+    result = manager.reconcile(memory.read)
+    assert result.disabled == [patch.patch_id] and result.changed and not patch.enabled
+    memory.data[0:2] = b"\xaa\xbb"  # redo
+    assert manager.reconcile(memory.read).enabled == [patch.patch_id] and patch.enabled
+    memory.data[0:2] = b"\x12\x34"
+    drift = manager.reconcile(memory.read)
+    assert drift.drifted == [patch.patch_id] and not drift.changed and patch.enabled
+    no_op = memory.record(manager, 4, b"\x00")  # patched == original: either flag fits
+    assert manager.reconcile(memory.read).drifted == [patch.patch_id]
+    assert no_op.enabled
+
+
+def test_reconcile_after_an_external_undo_of_an_overlapping_toggle():
+    memory = Memory(bytes(16))
+    manager = PatchManager()
+    bottom = memory.record(manager, 0, b"\x11" * 8)
+    top = memory.record(manager, 4, b"\x22" * 8)
+    memory.apply(manager.toggle(top.patch_id))
+    assert memory[4:12] == b"\x11" * 4 + bytes(4)
+    memory.data[4:12] = b"\x22" * 8  # undo restores the top layer's bytes
+    result = manager.reconcile(memory.read)
+    assert (result.enabled, result.disabled, result.drifted) == ([top.patch_id], [], [])
+    assert top.enabled and bottom.enabled
+
+
+def test_reconcile_after_an_external_undo_of_enable_all_on_stacked_patches():
+    """No single flip explains the bytes: both stacked patches must flip together."""
+    memory = Memory(bytes(16))
+    manager = PatchManager()
+    first = memory.record(manager, 4, b"\x90")
+    second = memory.record(manager, 4, b"\x6f")  # the same byte patched again
+    memory.apply(manager.set_all(False))
+    before = bytes(memory.data)
+    memory.apply(manager.set_all(True))
+    memory.data[:] = before  # an undo of 'Enable All' outside the ledger
+    result = manager.reconcile(memory.read)
+    assert (result.enabled, result.disabled, result.drifted) == ([], [first.patch_id, second.patch_id], [])
+    assert not first.enabled and not second.enabled
+    assert_consistent(manager, memory, bytes(16))
+
+
+def test_reconcile_after_an_external_undo_and_redo_of_a_group_toggle():
+    initial = bytes(range(32))
+    memory = Memory(initial)
+    manager = PatchManager()
+    patches = [
+        memory.record(manager, 0, b"\xaa" * 8, group="g"),
+        memory.record(manager, 4, b"\xbb" * 8, group="g"),
+        memory.record(manager, 6, b"\xcc" * 2, group="g"),
+    ]
+    memory.apply(manager.set_group_enabled("g", False))
+    disabled = bytes(memory.data)
+    memory.apply(manager.toggle_group("g"))
+    enabled = bytes(memory.data)
+    memory.data[:] = disabled  # undo
+    result = manager.reconcile(memory.read)
+    assert result.drifted == [] and not any(patch.enabled for patch in patches)
+    assert_consistent(manager, memory, initial)
+    memory.data[:] = enabled  # redo
+    result = manager.reconcile(memory.read)
+    assert result.drifted == [] and all(patch.enabled for patch in patches)
+    assert_consistent(manager, memory, initial)
+
+
+def test_reconcile_search_is_bounded():
+    memory = Memory(bytes(4))
+    manager = PatchManager()
+    stack = [memory.record(manager, 1, bytes([value])) for value in range(1, 12)]  # 11 layers
+    memory.apply(manager.set_all(False))
+    before = bytes(memory.data)
+    memory.apply(manager.set_all(True))
+    memory.data[:] = before  # an undo of 'Enable All'
+    result = manager.reconcile(memory.read)
+    assert result.drifted == [patch.patch_id for patch in stack]  # too many layers to search
+    assert all(patch.enabled for patch in stack)
+    manager.remove(stack[0].patch_id)  # ten layers are searched
+    result = manager.reconcile(memory.read)
+    assert result.drifted == [] and not any(patch.enabled for patch in stack[1:])
+    assert_consistent(manager, memory, bytes(4))
+
+
+def test_reconcile_keeps_flags_when_no_assignment_explains_a_cluster():
+    memory = Memory(bytes(16))
+    manager = PatchManager()
+    bottom = memory.record(manager, 0, b"\x11" * 4)
+    top = memory.record(manager, 2, b"\x22" * 4)
+    memory.data[0:6] = b"\x77" * 6  # changed outside the ledger: no flags fit
+    result = manager.reconcile(memory.read)
+    assert (result.enabled, result.disabled) == ([], [])
+    assert result.drifted == [bottom.patch_id, top.patch_id]
+    assert bottom.enabled and top.enabled
+
+
+def test_reconcile_unreadable_and_bad_reads():
+    manager = PatchManager([Patch(0, 0, b"\x00", b"\x01"), Patch(5, 5, b"\x00\x00", b"\x01\x01")])
+    first, second = manager
+    result = manager.reconcile(lambda patch: None if patch is first else b"\x01")
+    assert result.unreadable == [first.patch_id, second.patch_id]
+    assert isinstance(result, ReconcileResult) and not result.changed
+    with pytest.raises(TypeError):
+        manager.reconcile(lambda patch: "text")  # type: ignore[arg-type,return-value]
+    assert manager.reconcile(lambda patch: memoryview(patch.patched)).drifted == []
+
+
+def test_reconcile_with_unknown_original():
+    manager = PatchManager([Patch(UNMAPPED, 0, b"", b"\x01")])
+    (patch,) = manager
+    assert manager.reconcile(lambda p: b"\x01").drifted == []
+    assert manager.reconcile(lambda p: b"\x07").drifted == [patch.patch_id]
+
+
+def test_with_base_originals():
+    memory = Memory(bytes(range(16)))
+    manager = PatchManager()
+    bottom = memory.record(manager, 2, b"\xaa" * 4)
+    top = memory.record(manager, 4, b"\xbb" * 4)  # records the bottom layer's bytes
+    alone = memory.record(manager, 12, b"\xcc")
+    assert top.original == b"\xaa\xaa\x06\x07"
+    based = manager.with_base_originals([top, alone, bottom])
+    assert based[0].original == bytes([4, 5, 6, 7]) and based[0].patch_id == top.patch_id
+    assert based[1] is alone and based[2].original == bottom.original
+    assert top.original == b"\xaa\xaa\x06\x07"  # the ledger itself is unchanged
+    unknown = Patch(UNMAPPED, 0, b"", b"\x01" * 4)
+    partial = Patch(UNMAPPED, 2, bytes(4), b"\x02" * 4)
+    assert PatchManager([unknown, partial]).with_base_originals([partial])[0].original == b""
+    with pytest.raises(UnknownPatchError):
+        manager.with_base_originals([Patch(0, 0, b"", b"\x00")])
+
+
+def test_coverage_mask():
+    first = Patch(0x10, 0x10, b"", b"\x00" * 4)
+    va_only = Patch(0x20, UNMAPPED, b"", b"\x00" * 2)
+    manager = PatchManager([first, va_only])
+    assert manager.coverage(Patch(0x12, 0x12, b"", b"\x00" * 4)) == bytearray(b"\x01\x01\x00\x00")
+    assert manager.coverage(Patch(0x1F, UNMAPPED, b"", b"\x00" * 3)) == bytearray(b"\x00\x01\x01")
+    assert manager.coverage(Patch(UNMAPPED, 0x20, b"", b"\x00")) == bytearray(1)  # different space
+    assert manager.coverage(first) == bytearray(4)  # a patch does not cover itself
+
+
+# ------------------------------------------------------------------- remap
+
+
+def test_remap_follows_a_rebased_layout():
+    old = [Segment(0x400000, 0x0, 0x400), Segment(0x401000, 0x400, 0x1000)]
+    new = [Segment(0x10000000, 0x0, 0x400), Segment(0x10001000, 0x400, 0x1000)]
+    text = Patch(0x401010, 0x410, b"\x00", b"\x01")
+    va_only = Patch(0x401234, UNMAPPED, b"", b"\x01")
+    overlay = Patch(UNMAPPED, 0x1700, b"", b"\x01")
+    manager = PatchManager([text, va_only, overlay])
+    assert manager.remap(old) == []
+    assert manager.remap(new) == [text.patch_id]
+    assert (text.addr, va_only.addr, overlay.addr) == (0x10001010, 0x401234, UNMAPPED)
+    assert manager.remap(new) == []
+    assert manager.remap([Segment(0x5000, 0x1700, 0x100)] + new) == [overlay.patch_id]
+    assert overlay.addr == 0x5000
+
+
+def test_remap_drops_addresses_that_no_longer_map_contiguously():
+    layout = [Segment(0x400000, 0x0, 0x400), Segment(0x401000, 0x400, 0x1000)]
+    straddling = Patch(0x4003FE, 0x3FE, b"", b"\x00" * 4)
+    manager = PatchManager([straddling])
+    assert manager.remap(layout) == [straddling.patch_id]
+    assert straddling.addr == UNMAPPED and straddling.file_offset == 0x3FE
+
+
+def test_remap_keeps_valid_aliases():
+    aliases = [Segment(0x1000, 0x0, 0x100), Segment(0x2000, 0x0, 0x100)]
+    alias = Patch(0x2010, 0x10, b"", b"\x01")
+    manager = PatchManager([alias])
+    assert manager.remap(aliases) == [] and alias.addr == 0x2010
+    assert manager.remap(aliases[:1]) == [alias.patch_id] and alias.addr == 0x1010
+
+
+# --------------------------------------------------------------- conflicts
+
+
+def test_detect_conflicts():
+    a = Patch(0x10, 0x100, b"", b"\x00" * 4)
+    b = Patch(0x12, 0x500, b"", b"\x00" * 4)  # overlaps a by address
+    c = Patch(0x40, 0x102, b"", b"\x00")  # overlaps a by file offset
+    d = Patch(0x14, 0x104, b"", b"\x00")  # touches a, overlaps b by address
+    e = Patch(UNMAPPED, 0x12, b"", b"\x00" * 8)  # file-only: never meets VA-only patches
+    f = Patch(0x13, UNMAPPED, b"", b"\x00")  # VA-only inside a and b
+    assert detect_conflicts([a, b, c, d, e, f]) == [(a, b), (a, c), (a, f), (b, d), (b, f)]
+    assert detect_conflicts([]) == []
+    aliases = [Patch(0x1000, 0x10, b"", b"\x00"), Patch(0x2000, 0x10, b"", b"\x00")]
+    assert detect_conflicts(aliases) == [tuple(aliases)]
+
+
+# ---------------------------------------------------------- queries & misc
+
+
+def test_queries():
+    manager = PatchManager()
+    first = Patch(0x401000, 0x400, b"\x00\x00", b"\x01\x01")
+    second = Patch(0x401001, 0x401, b"\x01", b"\x02", enabled=False)
+    va_only = Patch(0x500000, UNMAPPED, b"", b"\x03")
+    manager.add_many([first, second, va_only])
+    assert manager.find_at(0x401001) == [first, second]
+    assert manager.find_at(0x401002) == []
+    assert manager.find_at_file_offset(0x400) == [first]
+    assert manager.find_same(Patch(0x9999, 0x400, b"", b"\x01\x01")) is first
+    assert manager.find_same(Patch(0x401000, 0x400, b"", b"\x01\x02")) is None
+    assert manager.find_same(Patch(0x500000, UNMAPPED, b"", b"\x03")) is va_only
+    assert manager.index_of(va_only.patch_id) == 2
+    assert manager.enabled_patches() == [first, va_only]
+    snapshot = manager.patches
+    snapshot.clear()
+    assert len(manager) == 3
+    assert manager.effective_bytes(second.patch_id) == b"\x01"
+    assert manager.effective_bytes(va_only.patch_id) == b"\x03"
+
+
+def test_groups_and_notes():
+    manager = PatchManager([Patch(1, 1, b"\x00", b"\x01"), Patch(2, 2, b"\x00", b"\x02")])
+    first, second = manager
+    manager.set_group(first.patch_id, "keep")
+    manager.set_group(second.patch_id, "keep")
+    manager.set_note(first.patch_id, "why")
+    assert manager.groups == {"keep": [first.patch_id, second.patch_id]}
+    assert manager.rename_group("keep", "new") == 2
+    assert first.group == second.group == "new" and first.note == "why"
+    with pytest.raises(LedgerError):
+        manager.rename_group("keep", "x")
+    with pytest.raises(ValueError):
+        manager.set_group(first.patch_id, "g" * 1000)
+    with pytest.raises(TypeError):
+        manager.set_note(first.patch_id, None)  # type: ignore[arg-type]
+    assert first.group == "new"
+
+
+def test_overlay_window():
+    manager = PatchManager(
+        [
+            Patch(0, 10, b"", b"\x01\x02\x03"),
+            Patch(0, 11, b"", b"\x09", enabled=False),
+            Patch(5, UNMAPPED, b"", b"\x07"),
+            Patch(0, 12, b"", b"\x0c\x0d"),
+        ]
+    )
+    window = bytearray(4)
+    assert manager.overlay(window, base_offset=11) == 2
+    assert window == b"\x02\x0c\x0d\x00"
+    assert manager.overlay(bytearray(4), base_offset=100) == 0
+
+
+def test_json_round_trip_and_copy():
+    manager = PatchManager()
+    manager.add_many(
+        [
+            Patch(0x401000, 0x400, b"\x74", b"\xeb", group="g", note="n"),
+            Patch(UNMAPPED, 0x1700, b"", b"\x00\x01", enabled=False),
+        ]
+    )
+    restored = PatchManager.from_json(manager.to_json())
+    assert list(restored) == list(manager)
+    clone = manager.copy()
+    assert list(clone) == list(manager)
+    next(iter(clone)).note = "changed"
+    assert next(iter(manager)).note == "n"
+    for bad in ("", "{}", '{"version": 1, "patches": [1]}', "[]"):
+        with pytest.raises(ParseError):
+            PatchManager.from_json(bad)
+    assert len(PatchManager.from_json(PatchManager().to_json())) == 0
