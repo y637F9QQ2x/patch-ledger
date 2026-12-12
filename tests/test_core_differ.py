@@ -5,6 +5,7 @@ import random
 import pytest
 
 from patch_ledger.core.differ import apply_patches, coalesce, diff_bytes, merge_runs
+from patch_ledger.core.errors import LedgerError
 from patch_ledger.core.models import UNMAPPED, Patch
 
 
@@ -42,6 +43,21 @@ class TestDiffBytes:
     def test_accepts_bytearray_and_memoryview(self):
         patches = diff_bytes(bytearray(b"\x00\x01"), memoryview(b"\x00\x02"))
         assert _summary(patches) == [(1, 1, "01", "02")]
+
+    def test_max_patches_boundary(self):
+        original = bytes(20)
+        modified = bytes([1, 0] * 10)  # ten separate runs
+        assert len(diff_bytes(original, modified)) == 10
+        assert len(diff_bytes(original, modified, max_patches=10)) == 10
+        with pytest.raises(LedgerError, match="more than 9 differing runs"):
+            diff_bytes(original, modified, max_patches=9)
+        with pytest.raises(LedgerError):
+            diff_bytes(original, modified, max_patches=0)
+        assert diff_bytes(original, original, max_patches=0) == []
+        tail = bytes([0] * 19 + [1])  # the last run is emitted after the loop
+        assert len(diff_bytes(original, tail, max_patches=1)) == 1
+        with pytest.raises(LedgerError):
+            diff_bytes(original, bytes([1] + [0] * 18 + [1]), max_patches=1)
 
     @pytest.mark.parametrize(
         "args, kwargs, error",

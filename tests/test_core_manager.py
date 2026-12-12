@@ -1,12 +1,26 @@
 from __future__ import annotations
 
 import random
+import re
+import time
 
 import pytest
 
+from patch_ledger.core import formats
+from patch_ledger.core import manager as manager_module
 from patch_ledger.core.errors import LedgerError, ParseError, UnknownPatchError
-from patch_ledger.core.manager import PatchManager, ReconcileResult, detect_conflicts
+from patch_ledger.core.manager import (
+    MAX_CLUSTER_SIZE,
+    CoverageIndex,
+    PatchManager,
+    ReconcileResult,
+    detect_conflicts,
+    layer_key,
+)
 from patch_ledger.core.models import UNMAPPED, Patch, Segment, WriteOp
+
+REGRESSION_BOUND = 30.0
+"""Seconds; only catches algorithmic regressions (the operations take well under a second)."""
 
 
 class Memory:
@@ -613,3 +627,285 @@ def test_json_round_trip_and_copy():
         with pytest.raises(ParseError):
             PatchManager.from_json(bad)
     assert len(PatchManager.from_json(PatchManager().to_json())) == 0
+
+
+# --------------------------------------------------------- capacity and limits
+
+
+def test_stored_ledgers_are_not_limited_by_the_file_size_limit(monkeypatch):
+    monkeypatch.setattr(formats, "MAX_INPUT_SIZE", 64)
+    manager = PatchManager([Patch(1, 1, bytes(100), bytes(range(100)))])
+    text = manager.to_json()
+    assert len(text) > 64
+    assert list(PatchManager.from_json(text)) == list(manager)
+    with pytest.raises(ParseError, match="larger"):
+        formats.patches_from_json(text)  # files keep the limit
+
+
+def test_check_capacity_uses_the_load_limits(monkeypatch):
+    monkeypatch.setattr(manager_module, "MAX_PATCHES", 2)
+    monkeypatch.setattr(manager_module, "MAX_TOTAL_BYTES", 4)
+    monkeypatch.setattr(formats, "MAX_PATCHES", 2)
+    monkeypatch.setattr(formats, "MAX_TOTAL_BYTES", 4)
+    manager = PatchManager([Patch(0, 0, b"\x00", b"\x01"), Patch(2, 2, b"\x00\x00\x00", b"\x01\x02\x03")])
+    manager.check_capacity()  # exactly at both limits
+    assert len(PatchManager.from_json(manager.to_json())) == 2
+    manager.add(Patch(9, 9, b"\x00", b"\x01"))
+    with pytest.raises(LedgerError, match="at most 2 patches; this change was not applied"):
+        manager.check_capacity()
+    with pytest.raises(ParseError):
+        PatchManager.from_json(manager.to_json())
+    heavy = PatchManager([Patch(0, 0, bytes(5), b"\x01" * 5)])
+    with pytest.raises(LedgerError, match="at most 4 patched bytes"):
+        heavy.check_capacity()
+    with pytest.raises(ParseError):
+        PatchManager.from_json(heavy.to_json())
+
+
+def test_add_many_checks_ids_within_the_batch():
+    manager = PatchManager([Patch(0, 0, b"\x00", b"\x01", patch_id="a")])
+    twins = [Patch(1, 1, b"\x00", b"\x01", patch_id="b"), Patch(2, 2, b"\x00", b"\x01", patch_id="b")]
+    with pytest.raises(LedgerError, match="duplicate patch id 'b'"):
+        manager.add_many(twins)
+    assert len(manager) == 1
+    ops = manager.add_many(twins + [Patch(3, 3, b"\x00", b"\x01", patch_id="a")], renumber=True)
+    ids = [op.patch_id for op in ops]
+    assert len(manager) == 4 and len(set(ids)) == 3 and ids[0] == "b" and "a" not in ids
+
+
+# ------------------------------------------------------------ cluster limits
+
+
+def test_largest_cluster_of_stacked_chained_and_separate_patches():
+    assert PatchManager().largest_cluster() == 0
+    stacked = PatchManager([Patch(0x10, 0x10, b"", bytes([n])) for n in range(10)])
+    assert stacked.largest_cluster() == 10
+    chain = PatchManager([Patch(n * 2, n * 2, b"", b"\x00" * 3) for n in range(30)])  # neighbours overlap
+    assert chain.largest_cluster() == 30
+    touching = PatchManager([Patch(n * 2, n * 2, b"", b"\x00" * 2) for n in range(30)])
+    assert touching.largest_cluster() == 1
+    assert stacked.largest_cluster([Patch(0x10, 0x10, b"", b"\x01")] * 3) == 13
+    assert stacked.largest_cluster([Patch(0x10, UNMAPPED, b"", b"\x01")] * 3) == 10  # another space
+    with pytest.raises(TypeError):
+        stacked.largest_cluster(["patch"])  # type: ignore[list-item]
+
+
+def test_check_cluster_size():
+    manager = PatchManager([Patch(0x401000, 0x400, b"", bytes([n % 256])) for n in range(MAX_CLUSTER_SIZE)])
+    manager.check_cluster_size()
+    manager.check_cluster_size([Patch(0x401001, 0x401, b"", b"\x00")])  # touches, does not overlap
+    with pytest.raises(LedgerError, match=f"more than {MAX_CLUSTER_SIZE} patches would overlap at 0x401000"):
+        manager.check_cluster_size([Patch(0x401000, 0x400, b"", b"\x00")])
+    file_only = PatchManager([Patch(UNMAPPED, 0x20, b"", b"\x00")] * 1)
+    with pytest.raises(LedgerError, match="file offset 0x20"):
+        file_only.check_cluster_size([Patch(UNMAPPED, 0x20, b"", b"\x01") for _ in range(MAX_CLUSTER_SIZE)])
+
+
+# ------------------------------------------------- reference implementations
+
+_ONES = re.compile(rb"\x01+")
+
+
+def _canon(patch: Patch) -> tuple[str, int]:
+    return ("file", patch.file_offset) if patch.file_offset != UNMAPPED else ("va", patch.addr)
+
+
+def reference_remove(manager: PatchManager, patch_id: str) -> Patch:
+    """PatchManager.remove as it was before removals were batched (whole-ledger scan)."""
+    patches = manager._patches
+    patch = patches[patch_id]
+    if patch.original:
+        space, start = _canon(patch)
+        end = start + patch.size
+        pending = bytearray(b"\x01") * patch.size
+        order = list(patches)
+        position = order.index(patch_id)
+        for other_id in order[:position]:
+            other = patches[other_id]
+            other_space, other_start = _canon(other)
+            low, high = max(start, other_start), min(end, other_start + other.size)
+            if other_space == space and low < high:
+                pending[low - start : high - start] = bytes(high - low)
+        for other_id in order[position + 1 :]:
+            other = patches[other_id]
+            other_space, other_start = _canon(other)
+            low, high = max(start, other_start), min(end, other_start + other.size)
+            if other_space != space or low >= high:
+                continue
+            if other.original:
+                updated = bytearray(other.original)
+                for match in _ONES.finditer(pending, low - start, high - start):
+                    first, last = match.span()
+                    updated[first + start - other_start : last + start - other_start] = patch.original[first:last]
+                other.original = bytes(updated)
+            elif low == other_start and high == other_start + other.size and b"\x00" not in pending[low - start : high - start]:
+                other.original = patch.original[low - start : high - start]
+            pending[low - start : high - start] = bytes(high - low)
+    del patches[patch_id]
+    return patch
+
+
+def reference_conflicts(patches) -> list[tuple[Patch, Patch]]:
+    """detect_conflicts as it was before the active list became a heap."""
+    items = list(patches)
+    pairs = set()
+    for attribute in ("addr", "file_offset"):
+        entries = []
+        for index, patch in enumerate(items):
+            start = getattr(patch, attribute)
+            if start != UNMAPPED:
+                entries.append((start, start + patch.size, index))
+        entries.sort()
+        active = []
+        for start, end, index in entries:
+            active = [entry for entry in active if entry[0] > start]
+            for _, other in active:
+                pairs.add((min(other, index), max(other, index)))
+            active.append((end, index))
+    return [(items[first], items[second]) for first, second in sorted(pairs)]
+
+
+def random_ledger(rng: random.Random, count: int, span: int = 96) -> PatchManager:
+    """Overlapping patches in both layering spaces, some without original bytes."""
+    manager = PatchManager()
+    for _ in range(count):
+        start = rng.randrange(0, span)
+        size = rng.randrange(1, 12)
+        patched = bytes(rng.getrandbits(8) for _ in range(size))
+        original = b"" if rng.random() < 0.2 else bytes(rng.getrandbits(8) for _ in range(size))
+        kind = rng.random()
+        if kind < 0.15:
+            patch = Patch(0x1000 + start, UNMAPPED, original, patched)
+        elif kind < 0.3:
+            patch = Patch(UNMAPPED, start, original, patched)
+        else:
+            patch = Patch(0x1000 + start, start, original, patched)
+        patch.group = rng.choice(("", "a", "b"))
+        patch.enabled = rng.random() < 0.7
+        manager.add(patch)
+    return manager
+
+
+def snapshot(manager: PatchManager) -> list[tuple]:
+    return [(p.patch_id, p.addr, p.file_offset, p.original, p.patched, p.enabled, p.group) for p in manager]
+
+
+# -------------------------------------------------------------- equivalence
+
+
+def test_coverage_index_equals_coverage():
+    rng = random.Random(0xC0FE)
+    for _ in range(150):
+        manager = random_ledger(rng, rng.randrange(0, 25))
+        index = CoverageIndex(manager)
+        for _ in range(20):
+            query = random_ledger(rng, 1)
+            (patch,) = query
+            assert index.mask(patch) == manager.coverage(patch)
+    for _ in range(60):  # grown one patch at a time, as an import does
+        manager = PatchManager()
+        index = CoverageIndex()
+        for patch in random_ledger(rng, rng.randrange(1, 30)):
+            probe = next(iter(random_ledger(rng, 1)))
+            assert index.mask(probe) == manager.coverage(probe)
+            assert index.mask(patch) == manager.coverage(patch)
+            manager.add(patch)
+            index.add(patch)
+
+
+def test_layer_key_matches_find_same():
+    rng = random.Random(0x5A3E)
+    for _ in range(100):
+        manager = random_ledger(rng, rng.randrange(0, 20), span=24)
+        keys = {layer_key(patch) for patch in manager}
+        queries = [patch.copy(patch_id="q", original=b"") for patch in manager]
+        queries += [patch.copy(patch_id="r", addr=UNMAPPED) for patch in manager if patch.file_offset != UNMAPPED]
+        queries += list(random_ledger(rng, 10, span=24))
+        for query in queries:
+            assert (layer_key(query) in keys) == (manager.find_same(query) is not None)
+
+
+def test_remove_many_equals_sequential_removal():
+    rng = random.Random(0x4E3A)
+    for _ in range(200):
+        manager = random_ledger(rng, rng.randrange(1, 30), span=48)
+        reference = manager.copy()
+        ids = [patch.patch_id for patch in manager]
+        chosen = rng.sample(ids, rng.randrange(1, len(ids) + 1))
+        removed = manager._remove_many(chosen)
+        for patch_id in chosen:
+            reference_remove(reference, patch_id)
+        assert [patch.patch_id for patch in removed] == chosen
+        assert snapshot(manager) == snapshot(reference)
+
+
+def test_remove_equals_sequential_removal():
+    rng = random.Random(0x4E3B)
+    for _ in range(200):
+        manager = random_ledger(rng, rng.randrange(1, 25), span=32)
+        reference = manager.copy()
+        patch_id = rng.choice([patch.patch_id for patch in manager])
+        assert manager.remove(patch_id).patch_id == patch_id
+        reference_remove(reference, patch_id)
+        assert snapshot(manager) == snapshot(reference)
+
+
+def test_revert_group_equals_sequential_removal():
+    rng = random.Random(0x4E3C)
+    checked = 0
+    for _ in range(300):
+        manager = random_ledger(rng, rng.randrange(1, 30), span=48)
+        group = rng.choice(("", "a", "b"))
+        if not manager.group_members(group):
+            continue
+        reference = manager.copy()
+        try:
+            ops = manager.revert_group(group)
+        except LedgerError:  # unknown original bytes: nothing may have changed
+            with pytest.raises(LedgerError):
+                reference._set_flags({p.patch_id: False for p in reference.group_members(group)})
+            assert snapshot(manager) == snapshot(reference)
+            continue
+        members = reference.group_members(group)
+        expected = reference._set_flags({patch.patch_id: False for patch in members})
+        for patch in members:
+            reference_remove(reference, patch.patch_id)
+        assert ops == expected
+        assert snapshot(manager) == snapshot(reference)
+        checked += 1
+    assert checked > 50
+
+
+def test_detect_conflicts_equals_the_reference():
+    rng = random.Random(0xC0F1)
+    for _ in range(200):
+        patches = list(random_ledger(rng, rng.randrange(0, 30), span=40))
+        expected = reference_conflicts(patches)
+        assert detect_conflicts(patches) == expected
+        assert detect_conflicts(patches, limit=None) == expected
+        for limit in (0, 1, 3, 10):
+            limited = detect_conflicts(patches, limit=limit)
+            assert len(limited) == min(limit, len(expected))
+            assert set(map(_ids, limited)) <= set(map(_ids, expected))
+            assert limited == sorted(limited, key=lambda pair: (patches.index(pair[0]), patches.index(pair[1])))
+
+
+def _ids(pair: tuple[Patch, Patch]) -> tuple[str, str]:
+    return pair[0].patch_id, pair[1].patch_id
+
+
+# ------------------------------------------------------ algorithmic bounds
+
+
+def test_revert_group_of_many_patches_is_fast():
+    patches = []
+    for index in range(20_000):
+        start = 3 * (index // 2) + index % 2  # pairs that overlap by one byte
+        patches.append(Patch(start, start, b"\x00\x00", b"\x01\x02", group="g"))
+    manager = PatchManager()
+    manager.add_many(patches)
+    began = time.perf_counter()
+    ops = manager.revert_group("g")
+    assert time.perf_counter() - began < REGRESSION_BOUND
+    assert len(ops) == 20_000 and len(manager) == 0
+    assert ops[1].data == b"\x00\x00"  # the upper layer of a pair restores the base

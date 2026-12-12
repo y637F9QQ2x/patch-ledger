@@ -92,11 +92,20 @@ def test_entry_point_matches_the_required_shape():
     first = handler.body[0]
     assert isinstance(first, ast.ImportFrom) and first.level == 1
     assert first.module == "patch_ledger.plugin" and [(a.name, a.asname) for a in first.names] == [("register", "_r")]
-    assert [type(handler.handlers[0].type).__name__, handler.handlers[0].type.id] == ["Name", "ImportError"]
+    (except_handler,) = handler.handlers
+    assert [type(except_handler.type).__name__, except_handler.type.id] == ["Name", "ImportError"]
+    # Only ImportErrors caused by a missing binaryninja are swallowed; the rest re-raise.
+    assert except_handler.name == "_exc"
+    (condition,) = except_handler.body
+    assert isinstance(condition, ast.If) and not condition.orelse
+    (reraise,) = condition.body
+    assert isinstance(reraise, ast.Raise) and reraise.exc is None
+    assert "binaryninja" in ast.unparse(condition.test) and "__package__" in ast.unparse(condition.test)
 
 
 DANGEROUS_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
 DANGEROUS_MODULES = {
+    "asyncio",
     "subprocess",
     "socket",
     "ssl",
@@ -113,21 +122,35 @@ DANGEROUS_MODULES = {
     "multiprocessing",
     "webbrowser",
 }
-DANGEROUS_OS = {"system", "popen", "spawnl", "spawnv", "execv", "execl", "startfile", "fork"}
+DANGEROUS_OS = {"system", "popen", "startfile", "fork", "remove", "unlink"}
+DANGEROUS_OS_PREFIXES = ("spawn", "exec")
+
+
+def _dangerous_os_name(name: str) -> bool:
+    return name in DANGEROUS_OS or name.startswith(DANGEROUS_OS_PREFIXES)
+
+
+def test_dangerous_os_names_are_recognised():
+    for name in ("system", "popen", "spawnl", "spawnvpe", "execv", "execlp", "startfile", "fork", "remove", "unlink"):
+        assert _dangerous_os_name(name), name
+    for name in ("path", "fspath", "getcwd", "environ"):
+        assert not _dangerous_os_name(name), name
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
 def test_no_dynamic_code_processes_or_network(path):
     tree = _tree(path)
-    for level, module, _ in _imports(tree):
+    for level, module, names in _imports(tree):
         assert level or module.split(".")[0] not in DANGEROUS_MODULES, f"{_rel(path)} imports {module}"
+        if not level and module == "os":
+            assert not [name for name in names if _dangerous_os_name(name)], f"{_rel(path)} imports {names} from os"
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name):
                 assert func.id not in DANGEROUS_CALLS, f"{_rel(path)}:{node.lineno} calls {func.id}"
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "os":
-                assert func.attr not in DANGEROUS_OS, f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
+                assert not _dangerous_os_name(func.attr), f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES + TEST_FILES, ids=_rel)

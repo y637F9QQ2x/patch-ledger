@@ -12,10 +12,11 @@ from __future__ import annotations
 import io
 import json
 import re
+from types import MappingProxyType
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from .differ import coalesce, merge_runs
-from .errors import FormatError, ParseError
+from .errors import FormatError, NewerVersionError, ParseError
 from .models import ADDRESS_LIMIT, UNMAPPED, Patch
 
 __all__ = [
@@ -57,7 +58,11 @@ IPS_MAX_RECORD = 0xFFFF
 RLE_MIN_RUN = 16
 
 _READ_CHUNK = 1 << 20
-_RUN_RE = re.compile(rb"(.)\1{%d,}" % (RLE_MIN_RUN - 1), re.DOTALL)
+_RLE_WINDOW = 1 << 20
+"""Bytes searched per regex call when looking for RLE runs (bounds how long the GIL is held)."""
+_RUN_START = re.compile(rb"(.)\1{%d}" % (RLE_MIN_RUN - 1), re.DOTALL)
+_WRITE_BATCH = 65536
+"""Text lines the DIF and x64dbg writers collect before encoding them."""
 _DIF_RECORD = re.compile(r"([0-9A-Fa-f]{1,16}):[ \t]*([0-9A-Fa-f]{2})[ \t]+([0-9A-Fa-f]{2})")
 _X64_RECORD = re.compile(
     r"(?:0[xX])?([0-9A-Fa-f]{1,16}):(?:0[xX])?([0-9A-Fa-f]{1,2})->(?:0[xX])?([0-9A-Fa-f]{1,2})"
@@ -231,6 +236,45 @@ def _check_width(width: Any) -> int:
     return width
 
 
+def _check_image_base(image_base: Any) -> int:
+    if isinstance(image_base, bool) or not isinstance(image_base, int) or image_base < 0:
+        raise ValueError("image_base must be a non-negative int")
+    return image_base
+
+
+def _rle_runs(data: bytes, window: int = _RLE_WINDOW) -> Iterator[tuple[int, int]]:
+    """Yield ``(start, end)`` of every run of :data:`RLE_MIN_RUN` or more equal bytes.
+
+    The result equals the spans of ``re.finditer(rb"(.)\\1{15,}", data, re.DOTALL)``,
+    but no single regex or string call looks at more than ``window`` bytes, so the
+    GIL is released regularly even for runs or buffers of many megabytes.  A window
+    without a match is followed by one that overlaps it by ``RLE_MIN_RUN - 1`` bytes:
+    a run that starts any earlier would have matched completely inside the window.
+    """
+    if window <= RLE_MIN_RUN:
+        raise ValueError(f"window must be larger than {RLE_MIN_RUN}")
+    size = len(data)
+    position = 0
+    while position < size:
+        stop = min(size, position + window)
+        match = _RUN_START.search(data, position, stop)
+        if match is None:
+            if stop >= size:
+                return
+            position = stop - (RLE_MIN_RUN - 1)
+            continue
+        start, end = match.span()
+        value = data[start : start + 1]
+        while end < size:  # follow the run in bounded slices
+            chunk = data[end : min(size, end + window)]
+            run = len(chunk) - len(chunk.lstrip(value))
+            end += run
+            if run < len(chunk):
+                break
+        yield start, end
+        position = end
+
+
 # ------------------------------------------------------------------------ base class
 
 
@@ -336,8 +380,7 @@ class IPSFormat(PatchFormat):
         pieces: list[list[Any]] = []
         position = 0
         if rle:
-            for match in _RUN_RE.finditer(data):
-                start, end = match.span()
+            for start, end in _rle_runs(data):
                 if start > position:
                     pieces.append([position, start, False])
                 pieces.append([start, end, True])
@@ -479,13 +522,18 @@ class DIFFormat(PatchFormat):
         digits = _check_width(width) if width is not None else (8 if highest <= 0xFFFFFFFF else 16)
         if highest >= 16**digits:
             raise FormatError(f"offset {highest:#x} does not fit in {digits} hex digits")
-        lines = [self.header, "", name]
+        out = bytearray(f"{self.header}\n\n{name}\n".encode("utf-8"))
+        batch: list[str] = []
         for patch in merged:
             base = patch.file_offset
             for index, (old, new) in enumerate(zip(patch.original, patch.patched)):
                 if old != new:
-                    lines.append(f"{base + index:0{digits}X}: {old:02X} {new:02X}")
-        return ("\n".join(lines) + "\n").encode("utf-8")
+                    batch.append(f"{base + index:0{digits}X}: {old:02X} {new:02X}\n")
+                    if len(batch) >= _WRITE_BATCH:
+                        out += "".join(batch).encode("utf-8")
+                        batch.clear()
+        out += "".join(batch).encode("utf-8")
+        return bytes(out)
 
     def loads(self, data: Any) -> list[Patch]:
         """Parse DIF text into file-offset patches with original bytes."""
@@ -563,11 +611,12 @@ class X64dbgFormat(PatchFormat):
     ) -> bytes:
         """Encode changed bytes; every patch needs a virtual address and original bytes."""
         name = _plain_name(module, "module")
-        if isinstance(image_base, bool) or not isinstance(image_base, int) or image_base < 0:
-            raise ValueError("image_base must be a non-negative int")
+        _check_image_base(image_base)
         digits = _check_width(width)
+        limit = 16**digits
         merged = _prepare(patches, space="va", need_original=True)
-        lines = [">" + name]
+        out = bytearray(f">{name}\n".encode("utf-8"))
+        batch: list[str] = []
         for patch in merged:
             if patch.addr < image_base:
                 raise FormatError(
@@ -577,10 +626,14 @@ class X64dbgFormat(PatchFormat):
                 if old == new:
                     continue
                 rva = patch.addr + index - image_base
-                if rva >= 16**digits:
+                if rva >= limit:
                     raise FormatError(f"RVA {rva:#x} does not fit in {digits} hex digits")
-                lines.append(f"{rva:0{digits}X}:{old:02X}->{new:02X}")
-        return ("\n".join(lines) + "\n").encode("utf-8")
+                batch.append(f"{rva:0{digits}X}:{old:02X}->{new:02X}\n")
+                if len(batch) >= _WRITE_BATCH:
+                    out += "".join(batch).encode("utf-8")
+                    batch.clear()
+        out += "".join(batch).encode("utf-8")
+        return bytes(out)
 
     def loads_modules(self, data: Any) -> dict[str, list[Patch]]:
         """Parse all sections; patch addresses are RVAs and file offsets are unknown."""
@@ -622,21 +675,25 @@ class X64dbgFormat(PatchFormat):
         """Stream variant of :meth:`loads_modules`."""
         return self.loads_modules(_read_input(stream))
 
-    def loads(
-        self, data: Any, *, image_base: int = 0, module: str | None = None
-    ) -> list[Patch]:
-        """Parse one module's patches; addresses become ``image_base + RVA``."""
-        if isinstance(image_base, bool) or not isinstance(image_base, int) or image_base < 0:
-            raise ValueError("image_base must be a non-negative int")
-        patches = select_module(self.loads_modules(data), module)
+    def rebase(self, patches: Iterable[Patch], image_base: int) -> list[Patch]:
+        """Move RVA patches (from :meth:`loads_modules`) to ``image_base + RVA``."""
+        _check_image_base(image_base)
+        items = list(patches)
         if not image_base:
-            return patches
+            return items
         rebased: list[Patch] = []
-        for patch in patches:
+        for patch in items:
             if patch.addr + image_base + patch.size > ADDRESS_LIMIT:
                 raise ParseError(f"RVA {patch.addr:#x} plus image base overflows")
             rebased.append(patch.copy(addr=patch.addr + image_base))
         return rebased
+
+    def loads(
+        self, data: Any, *, image_base: int = 0, module: str | None = None
+    ) -> list[Patch]:
+        """Parse one module's patches; addresses become ``image_base + RVA``."""
+        _check_image_base(image_base)
+        return self.rebase(select_module(self.loads_modules(data), module), image_base)
 
 
 # ----------------------------------------------------------------------------- JSON
@@ -678,12 +735,23 @@ def patches_to_json(patches: Iterable[Patch], *, indent: int | None = None) -> s
     return json.dumps(document, indent=indent)
 
 
-def patches_from_json(text: str) -> list[Patch]:
-    """Parse a Patch Ledger JSON document; raises :class:`ParseError` when invalid."""
+_INPUT_LIMIT = -1
+"""Default of ``patches_from_json(max_chars=...)``: :data:`MAX_INPUT_SIZE` at call time."""
+
+
+def patches_from_json(text: str, *, max_chars: int | None = _INPUT_LIMIT) -> list[Patch]:
+    """Parse a Patch Ledger JSON document; raises :class:`ParseError` when invalid.
+
+    ``max_chars`` caps the length of ``text`` (default :data:`MAX_INPUT_SIZE`); ``None``
+    skips that check, for text that is already in memory such as a stored ledger.  The
+    :data:`MAX_PATCHES` and :data:`MAX_TOTAL_BYTES` limits always apply.  A document
+    written by a newer release raises :class:`~.errors.NewerVersionError`.
+    """
     if not isinstance(text, str):
         raise TypeError("expected str")
-    if len(text) > MAX_INPUT_SIZE:
-        raise ParseError(f"input is larger than {MAX_INPUT_SIZE} characters")
+    limit = MAX_INPUT_SIZE if max_chars == _INPUT_LIMIT else max_chars
+    if limit is not None and len(text) > limit:
+        raise ParseError(f"input is larger than {limit} characters")
     try:
         document = json.loads(
             text,
@@ -703,6 +771,8 @@ def patches_from_json(text: str) -> list[Patch]:
     version = document.get("version")
     if isinstance(version, bool) or not isinstance(version, int):
         raise ParseError("missing or invalid 'version'")
+    if version > _JSON_VERSION:
+        raise NewerVersionError(f"unsupported version {version} (written by a newer Patch Ledger)")
     if version != _JSON_VERSION:
         raise ParseError(f"unsupported version {version}")
     entries = document.get("patches")
@@ -751,7 +821,10 @@ DIF = DIFFormat()
 JSON = JSONFormat()
 X64DBG = X64dbgFormat()
 
-FORMATS: dict[str, PatchFormat] = {fmt.name: fmt for fmt in (IPS, IPS32, DIF, JSON, X64DBG)}
+FORMATS: Mapping[str, PatchFormat] = MappingProxyType(
+    {fmt.name: fmt for fmt in (IPS, IPS32, DIF, JSON, X64DBG)}
+)
+"""Read-only registry of the supported formats by name."""
 
 
 def get_format(name: str) -> PatchFormat:

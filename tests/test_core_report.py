@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import pytest
+import json
 
-from patch_ledger.core.errors import ParseError
-from patch_ledger.core.hexutil import format_hex, hex_preview, parse_hex_bytes
+from patch_ledger.core.formats import patches_from_json, patches_to_json
+from patch_ledger.core.manager import detect_conflicts
 from patch_ledger.core.models import UNMAPPED, Patch
 from patch_ledger.core.report import (
+    MAX_CONFLICT_LINES,
     STATE_DISABLED,
     STATE_DRIFTED,
     STATE_ENABLED,
@@ -84,42 +85,78 @@ class TestReport:
         assert "1 patch, 1 enabled, 0 disabled, 1 bytes, 1 group" in text
 
 
-class TestHex:
-    @pytest.mark.parametrize(
-        "text, expected",
-        [
-            ("90", b"\x90"),
-            ("90 90", b"\x90\x90"),
-            ("EB05", b"\xeb\x05"),
-            ("eb 05\tc3\n", b"\xeb\x05\xc3"),
-            ("0x90,0x91", b"\x90\x91"),
-            ("0X90; 0x91: 92", b"\x90\x91\x92"),
-            ("\\x90\\x91", b"\x90\x91"),
-            ("  48 8B 05  ", b"\x48\x8b\x05"),
-        ],
-    )
-    def test_parse(self, text, expected):
-        assert parse_hex_bytes(text) == expected
+class TestHostileText:
+    """Imported notes and groups must not break or hide parts of the report."""
 
-    @pytest.mark.parametrize("text", ["", "   ", "9", "0x", "zz", "90 9", "0x9", "90-90", "0x0x90", "9 0"])
-    def test_parse_rejects(self, text):
-        with pytest.raises(ParseError):
-            parse_hex_bytes(text)
+    @staticmethod
+    def _hostile():
+        return [
+            Patch(0x10, 0x10, b"\x00", b"\x01", note="\x00hidden"),
+            Patch(0x11, 0x10, b"\x00", b"\x02", group="\ud800"),  # overlaps the first by offset
+            Patch(0x20, 0x20, b"\x00", b"\x03", note="g\x07h\x7fi\r\nj"),
+            Patch(0x30, 0x30, b"\x00", b"\x04"),
+        ]
 
-    def test_parse_limits(self):
-        assert parse_hex_bytes("00" * 8, max_size=8) == bytes(8)
-        with pytest.raises(ParseError):
-            parse_hex_bytes("00" * 9, max_size=8)
-        with pytest.raises(ParseError):
-            parse_hex_bytes("0" * 200, max_size=8)
-        with pytest.raises(ParseError):
-            parse_hex_bytes(b"90")  # type: ignore[arg-type]
+    def _check(self, patches):
+        conflicts = detect_conflicts(patches)
+        assert conflicts
+        markdown = render_markdown(patches, title="t", conflicts=conflicts)
+        markdown.encode("utf-8")  # a lone surrogate would raise here
+        assert "\x00" not in markdown
+        assert not [char for char in markdown if ord(char) < 0x20 and char != "\n"]
+        for number in range(1, 5):
+            assert f"| {number} |" in markdown
+        assert "## Conflicts" in markdown and "- #1 (0x10) overlaps #2 (0x11)" in markdown
+        text = render_text(patches, title="t", conflicts=conflicts)
+        text.encode("utf-8")
+        assert "\x00" not in text and "Conflicts:" in text
+        return markdown
 
-    def test_format(self):
-        assert format_hex(b"\x00\xab") == "00 AB"
-        assert format_hex(b"\x00\xab", sep="") == "00AB"
-        assert format_hex(b"") == ""
-        assert hex_preview(b"\x01\x02", 2) == "01 02"
-        assert hex_preview(b"\x01\x02\x03", 2) == "01 02 ..."
-        with pytest.raises(ValueError):
-            hex_preview(b"", 0)
+    def test_control_characters_and_lone_surrogates(self):
+        markdown = self._check(self._hostile())
+        assert "|  hidden |" in markdown
+        assert "| ? |" in markdown  # the lone surrogate group
+        assert "g h i  j" in markdown
+
+    def test_the_same_text_loaded_from_json(self):
+        document = json.loads(patches_to_json(self._hostile()))
+        assert document["patches"][0]["note"] == "\x00hidden"
+        text = json.dumps(document)  # escapes NUL and the lone surrogate as \u0000 / \ud800
+        assert "\\u0000" in text and "\\ud800" in text
+        self._check(patches_from_json(text))
+
+    def test_links_and_images_are_escaped(self):
+        patch = Patch(0x10, 0x10, b"\x00", b"\x01", note="[a](b) ![c](d)", group="~x~")
+        markdown = render_markdown([patch], title="t")
+        assert "\\[a\\](b) \\!\\[c\\](d)" in markdown
+        assert "[a](" not in markdown and "![c]" not in markdown and "[c](" not in markdown
+        assert "\\~x\\~" in markdown
+
+
+class TestConflictLimit:
+    @staticmethod
+    def _stacked(count):
+        return [Patch(0x1000, 0x400, b"\x00", bytes([index % 256])) for index in range(count)]
+
+    def test_markdown_lists_at_most_the_limit(self):
+        patches = self._stacked(64)  # 2016 overlapping pairs
+        conflicts = detect_conflicts(patches)
+        assert len(conflicts) == 2016
+        lines = render_markdown(patches, title="t", conflicts=conflicts).splitlines()
+        rows = [line for line in lines if line.startswith("- #")]
+        assert len(rows) == MAX_CONFLICT_LINES == 1000
+        assert lines.count("- ... further overlapping pairs not listed") == 1
+        assert rows[0] == "- #1 (0x1000) overlaps #2 (0x1000)"
+
+    def test_text_lists_at_most_the_limit(self):
+        patches = self._stacked(64)
+        lines = render_text(patches, title="t", conflicts=detect_conflicts(patches)).splitlines()
+        assert sum(1 for line in lines if " overlaps " in line) == MAX_CONFLICT_LINES
+        assert lines[-1] == "  ... further overlapping pairs not listed"
+
+    def test_exactly_the_limit_needs_no_summary_line(self):
+        patches = self._stacked(64)
+        conflicts = detect_conflicts(patches)[:MAX_CONFLICT_LINES]
+        markdown = render_markdown(patches, title="t", conflicts=conflicts)
+        assert "not listed" not in markdown
+        assert "not listed" not in render_text(patches, title="t", conflicts=conflicts)

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from typing import Collection, Iterable, Sequence
 
 from .hexutil import hex_preview
 from .models import UNMAPPED, Patch
 
 __all__ = [
+    "MAX_CONFLICT_LINES",
     "STATE_DISABLED",
     "STATE_DRIFTED",
     "STATE_ENABLED",
@@ -22,7 +24,12 @@ STATE_DISABLED = "disabled"
 STATE_DRIFTED = "modified"
 STATE_UNREADABLE = "unreadable"
 
+MAX_CONFLICT_LINES = 1000
+"""Most overlapping pairs a report lists; further pairs are summarised in one line."""
+
 _PREVIEW = 16
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_NOT_LISTED = "... further overlapping pairs not listed"
 
 
 def patch_state(patch: Patch, drifted: Collection[str] = (), unreadable: Collection[str] = ()) -> str:
@@ -38,19 +45,32 @@ def _location(value: int) -> str:
     return "-" if value == UNMAPPED else f"{value:#x}"
 
 
+def _printable(text: str) -> str:
+    """``text`` with lone surrogates replaced by ``?`` and control characters by spaces.
+
+    Binary Ninja passes reports to its core as NUL-terminated UTF-8, so a NUL would cut
+    the report short and a lone surrogate would make encoding it fail.
+    """
+    return _CONTROL.sub(" ", text.encode("utf-8", "replace").decode("utf-8"))
+
+
 def _md(text: str) -> str:
-    """Escape text for a Markdown table cell (also neutralises inline HTML)."""
+    """Escape text for a Markdown table cell (also neutralises inline HTML, links and
+    images)."""
     return (
-        text.replace("&", "&amp;")
+        _printable(text)
+        .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
         .replace("\\", "\\\\")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace("!", "\\!")
+        .replace("~", "\\~")
         .replace("|", "\\|")
         .replace("`", "\\`")
         .replace("*", "\\*")
         .replace("_", "\\_")
-        .replace("\r", " ")
-        .replace("\n", " ")
     )
 
 
@@ -99,7 +119,8 @@ def render_markdown(
     unreadable: Collection[str] = (),
     conflicts: Iterable[tuple[Patch, Patch]] = (),
 ) -> str:
-    """Markdown table of ``patches`` (numbered from 1) plus a conflict list."""
+    """Markdown table of ``patches`` (numbered from 1) plus a conflict list of at most
+    :data:`MAX_CONFLICT_LINES` pairs."""
     lines = [f"# {_md(title)}", "", _summary(patches, drifted, unreadable), ""]
     if patches:
         lines.append("| # | State | Address | File offset | Size | Original | Patched | Group | Note |")
@@ -123,10 +144,12 @@ def render_markdown(
     if rows:
         lines.append("## Conflicts")
         lines.append("")
-        for first_no, second_no, first, second in rows:
+        for first_no, second_no, first, second in rows[:MAX_CONFLICT_LINES]:
             lines.append(
                 f"- #{first_no} ({_where(first)}) overlaps #{second_no} ({_where(second)})"
             )
+        if len(rows) > MAX_CONFLICT_LINES:
+            lines.append(f"- {_NOT_LISTED}")
         lines.append("")
     return "\n".join(lines)
 
@@ -161,6 +184,8 @@ def render_text(
     if rows:
         lines.append("")
         lines.append("Conflicts:")
-        for first_no, second_no, first, second in rows:
+        for first_no, second_no, first, second in rows[:MAX_CONFLICT_LINES]:
             lines.append(f"  #{first_no} ({_where(first)}) overlaps #{second_no} ({_where(second)})")
+        if len(rows) > MAX_CONFLICT_LINES:
+            lines.append(f"  {_NOT_LISTED}")
     return "\n".join(lines) + "\n"

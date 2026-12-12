@@ -14,6 +14,7 @@ import pytest
 
 from patch_ledger.core.errors import ParseError
 from patch_ledger.core.formats import DIF, FORMATS, IPS, IPS32, JSON, X64DBG
+from patch_ledger.core.hexutil import parse_hex_bytes
 from patch_ledger.core.models import UNMAPPED, Patch
 
 ITERATIONS = 2500
@@ -241,3 +242,69 @@ def test_random_garbage(name):
     for _ in range(2000):
         garbage = bytes(rng.getrandbits(8) for _ in range(rng.randrange(0, 120)))
         _parse(name, rng.choice(prefixes) + garbage)
+
+
+# ------------------------------------------------------------- hex user input
+
+HEX_ITERATIONS = 2500
+HEX_ALPHABET = "0123456789abcdefABCDEFxX\\ ,;:\t\n-gZéあ"
+
+
+def _hex_text(rng: random.Random) -> str:
+    """Hex in the accepted notations, then mutated."""
+    data = bytes(rng.getrandbits(8) for _ in range(rng.randrange(1, 24)))
+    style = rng.randrange(4)
+    if style == 0:
+        text = data.hex(" ")
+    elif style == 1:
+        text = data.hex()
+    elif style == 2:
+        text = ",".join(f"0x{byte:02X}" for byte in data)
+    else:
+        text = "".join(f"\\x{byte:02x}" for byte in data)
+    chars = list(text)
+    for _ in range(rng.randrange(0, 4)):
+        choice = rng.randrange(4)
+        position = rng.randrange(len(chars) + 1)
+        if choice == 0 and chars:
+            del chars[min(position, len(chars) - 1)]
+        elif choice == 1:
+            chars.insert(position, rng.choice(HEX_ALPHABET))
+        elif choice == 2 and chars:
+            chars[min(position, len(chars) - 1)] = rng.choice(HEX_ALPHABET)
+        else:
+            chars[position:position] = list(rng.choice(("0x", "\\x", "  ", "0", "00" * rng.randrange(1, 4))))
+    return "".join(chars)
+
+
+def test_mutated_hex_input_raises_only_parse_error():
+    rng = random.Random(0x4E58)
+    outcomes = collections.Counter()
+    for _ in range(HEX_ITERATIONS):
+        text = _hex_text(rng)
+        max_size = rng.choice((1, 4, 8, 64, 1 << 20))
+        try:
+            data = parse_hex_bytes(text, max_size=max_size)
+        except ParseError:
+            outcomes["rejected"] += 1
+            continue
+        assert isinstance(data, bytes) and 1 <= len(data) <= max_size
+        outcomes["accepted"] += 1
+    assert sum(outcomes.values()) == HEX_ITERATIONS >= 2000
+    assert outcomes["accepted"] > HEX_ITERATIONS // 10 and outcomes["rejected"] > HEX_ITERATIONS // 10
+
+
+def test_unmutated_hex_notations_round_trip():
+    rng = random.Random(0x4E59)
+    for _ in range(500):
+        data = bytes(rng.getrandbits(8) for _ in range(rng.randrange(1, 64)))
+        for text in (
+            data.hex(" "),
+            data.hex().upper(),
+            ", ".join(f"0x{byte:02x}" for byte in data),
+            "".join(f"\\x{byte:02X}" for byte in data),
+        ):
+            assert parse_hex_bytes(text) == data
+        assert parse_hex_bytes(data.hex(), max_size=len(data)) == data
+        with pytest.raises(ParseError):
+            parse_hex_bytes(data.hex() + "00", max_size=len(data))

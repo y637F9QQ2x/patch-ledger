@@ -1,18 +1,32 @@
 from __future__ import annotations
 
+import collections
 import os
 import sys
+import time
 
 import binaryninja as bn
 import pytest
 
 from patch_ledger import bn_adapter as adapter
-from patch_ledger.core.errors import ParseError
+from patch_ledger.core import formats
+from patch_ledger.core import manager as manager_module
+from patch_ledger.core.errors import LedgerError, ParseError
 from patch_ledger.core.formats import DIF, IPS, IPS32, JSON, X64DBG
-from patch_ledger.core.manager import PatchManager
+from patch_ledger.core.manager import MAX_CLUSTER_SIZE, PatchManager
 from patch_ledger.core.models import UNMAPPED, Patch, Segment, WriteOp
 
 RAW_SIZE = 0x1800
+REGRESSION_BOUND = 30.0
+"""Seconds; only catches algorithmic regressions (the imports take a few seconds)."""
+
+
+@pytest.fixture
+def small_caps(monkeypatch):
+    """Ledger capacity of 3 patches and 8 patched bytes, for saving and loading alike."""
+    for module in (formats, manager_module):
+        monkeypatch.setattr(module, "MAX_PATCHES", 3)
+        monkeypatch.setattr(module, "MAX_TOTAL_BYTES", 8)
 
 
 def flip(data: bytes) -> bytes:
@@ -80,6 +94,24 @@ def test_original_file_path(sample, tmp_path):
     assert adapter.original_file_path(only_database) is None
     missing = bn.FakeBinaryView(b"\x00", file=bn.FakeFileMetadata(str(tmp_path / "gone.exe")))
     assert adapter.original_file_path(missing) is None
+
+
+def test_original_file_path_never_touches_network_paths(sample, monkeypatch):
+    checked = []
+    real_isfile = os.path.isfile
+
+    def isfile(path):
+        assert not str(path).startswith(("\\\\", "//")), path
+        checked.append(path)
+        return real_isfile(path)
+
+    monkeypatch.setattr(adapter.os.path, "isfile", isfile)
+    for unc in ("\\\\host\\share\\x.exe", "//host/share/x.exe"):
+        remote = bn.FakeBinaryView(b"\x00", file=bn.FakeFileMetadata(unc, unc))
+        assert adapter.original_file_path(remote) is None
+    assert checked == []
+    mixed = bn.FakeBinaryView(b"\x00", file=bn.FakeFileMetadata(sample.path, "\\\\host\\share\\x.exe"))
+    assert adapter.original_file_path(mixed) == sample.path and checked == [sample.path]
 
 
 # --------------------------------------------------------------------- I/O
@@ -190,7 +222,7 @@ def test_ledger_round_trip(sample):
     assert list(adapter.load_ledger(sample.view)) == list(manager)
 
 
-@pytest.mark.parametrize("stored", ["{not json", '{"version": 7, "patches": []}', 42, ["x"]])
+@pytest.mark.parametrize("stored", ["{not json", '{"version": 0, "patches": []}', 42, ["x"]])
 def test_corrupt_ledger_is_quarantined(sample, stored):
     sample.view.store_metadata(adapter.METADATA_KEY, stored)
     assert len(adapter.load_ledger(sample.view)) == 0
@@ -198,6 +230,71 @@ def test_corrupt_ledger_is_quarantined(sample, stored):
     assert kept == (stored if isinstance(stored, str) else repr(stored))
     assert bn.log.find("error", "could not be read")
     assert adapter.peek_ledger(sample.view) is None
+
+
+@pytest.mark.parametrize("version", [2, 7])
+def test_a_newer_ledger_is_neither_quarantined_nor_overwritten(sample, version):
+    stored = '{"format":"patch-ledger","version":%d,"patches":[]}' % version
+    sample.view.store_metadata(adapter.METADATA_KEY, stored)
+    with pytest.raises(LedgerError, match="written by a newer Patch Ledger"):
+        adapter.load_ledger(sample.view)
+    with pytest.raises(LedgerError):
+        adapter.load_synced(sample.view)
+    assert adapter.peek_ledger(sample.view) is None
+    assert sample.view.metadata_store == {adapter.METADATA_KEY: stored}
+
+
+@pytest.mark.parametrize("error", [RecursionError("maximum recursion depth exceeded"), TypeError("unknown kind")])
+def test_unreadable_metadata_is_tolerated(sample, monkeypatch, error):
+    def broken(key):
+        raise error
+
+    monkeypatch.setattr(sample.view, "query_metadata", broken)
+    assert len(adapter.load_ledger(sample.view)) == 0
+    assert bn.log.find("error", f"the stored ledger could not be read ({type(error).__name__}")
+    assert adapter.peek_ledger(sample.view) is None
+    assert adapter.CORRUPT_METADATA_KEY not in sample.view.metadata_store
+
+
+def test_a_stored_ledger_larger_than_the_file_limit_loads(sample, monkeypatch):
+    """The text size limit for patch files does not apply to the stored ledger."""
+    monkeypatch.setattr(formats, "MAX_INPUT_SIZE", 256)
+    big = Patch(UNMAPPED, 0x100, bytes(range(200)) * 3, bytes(range(1, 201)) * 3, note="n" * 100)
+    manager = PatchManager([big, Patch(0x401000, 0x400, b"\x00", b"\x01")])
+    adapter.save_ledger(sample.view, manager)
+    assert len(sample.view.metadata_store[adapter.METADATA_KEY]) > 2 * 256
+    assert list(adapter.load_ledger(sample.view)) == list(manager)
+    loaded, _ = adapter.load_synced(sample.view)
+    assert [patch.patch_id for patch in loaded] == [patch.patch_id for patch in manager]
+    assert len(adapter.peek_ledger(sample.view)) == 2
+    assert adapter.CORRUPT_METADATA_KEY not in sample.view.metadata_store
+
+
+def test_save_refuses_a_ledger_over_capacity(sample, small_caps):
+    manager = PatchManager([Patch(n, n, b"\x00", b"\x01") for n in range(3)])
+    adapter.save_ledger(sample.view, manager)
+    stored = sample.view.metadata_store[adapter.METADATA_KEY]
+    assert len(adapter.load_ledger(sample.view)) == 3  # at the limit: still loadable
+    manager.add(Patch(10, 10, b"\x00", b"\x01"))
+    with pytest.raises(LedgerError, match="at most 3 patches"):
+        adapter.save_ledger(sample.view, manager)
+    assert sample.view.metadata_store[adapter.METADATA_KEY] == stored
+    heavy = PatchManager([Patch(0, 0, bytes(9), b"\x01" * 9)])
+    with pytest.raises(LedgerError, match="at most 8 patched bytes"):
+        adapter.save_ledger(sample.view, heavy)
+    assert sample.view.metadata_store[adapter.METADATA_KEY] == stored
+
+
+def test_import_over_capacity_is_reverted(sample, small_caps):
+    manager = PatchManager()
+    adapter.commit(sample.view, manager, manager.add(Patch(0x401000, 0x400, sample.original[0x400:0x401], b"\x90")))
+    stored = sample.view.metadata_store[adapter.METADATA_KEY]
+    expected = sample.raw_bytes(0, RAW_SIZE)
+    incoming = [Patch(UNMAPPED, 0x410 + 2 * n, b"", b"\xcc") for n in range(3)]
+    with pytest.raises(LedgerError, match="at most 3 patches"):
+        adapter.import_patches(sample.view, manager, incoming)
+    assert sample.raw_bytes(0, RAW_SIZE) == expected
+    assert sample.view.metadata_store[adapter.METADATA_KEY] == stored
 
 
 def test_quarantine_failure_is_tolerated(sample, monkeypatch):
@@ -224,6 +321,25 @@ def test_peek_ledger_is_cached_and_read_only(sample, monkeypatch):
     adapter.save_ledger(other, PatchManager())
     assert adapter.peek_ledger(other) is not None
     assert len(adapter._PEEK_CACHE) == 1
+
+
+def test_peek_cache_keeps_the_most_recently_used_ledgers(monkeypatch):
+    monkeypatch.setattr(adapter, "_PEEK_CACHE", collections.OrderedDict())
+    limit = adapter._PEEK_CACHE_LIMIT
+    assert limit == 8
+    views = [bn.FakeBinaryView(b"\x00" * 4) for _ in range(limit + 1)]  # one session each
+    for view in views:
+        adapter.save_ledger(view, PatchManager([Patch(0, 0, b"\x00", b"\x01")]))
+    first = [adapter.peek_ledger(view) for view in views[:limit]]
+    assert len(adapter._PEEK_CACHE) == limit
+    assert adapter.peek_ledger(views[0]) is first[0]  # a hit, which makes views[0] the newest
+    assert adapter.peek_ledger(views[limit]) is not None  # evicts views[1], now the oldest
+    keys = set(adapter._PEEK_CACHE)
+    assert len(keys) == limit
+    assert (views[1].file.session_id, "Raw") not in keys
+    assert {(view.file.session_id, "Raw") for view in views if view is not views[1]} == keys
+    assert adapter.peek_ledger(views[2]) is first[2]  # unchanged text: the same cached object
+    assert adapter.peek_ledger(views[1]) is not first[1]  # evicted, so parsed again
 
 
 def test_commit_applies_and_saves_in_one_step(sample):
@@ -393,6 +509,37 @@ def test_scan_detects_unreadable_view_data(sample, monkeypatch):
         adapter.scan_view(sample.view, PatchManager(), sample.path)
 
 
+def test_scan_stops_early_when_there_are_too_many_differences(sample, monkeypatch, tmp_path):
+    every_other = bytes(byte ^ 0xFF if index % 2 else byte for index, byte in enumerate(sample.original))
+    other = tmp_path / "other.exe"
+    other.write_bytes(every_other)
+    monkeypatch.setattr(adapter, "MAX_PATCHES", 20)
+    chunks = []
+    with pytest.raises(adapter.AdapterError, match="more than 20 differences .* is this the unmodified original"):
+        adapter.scan_view(sample.view, PatchManager(), str(other), progress=lambda d, t: chunks.append(d), chunk_size=0x100)
+    assert chunks == []  # the first chunk alone already had too many runs
+    monkeypatch.setattr(adapter, "MAX_PATCHES", 450)  # 128 runs per chunk
+    with pytest.raises(adapter.AdapterError, match="more than 450 differences"):
+        adapter.scan_view(sample.view, PatchManager(), str(other), progress=lambda d, t: chunks.append(d), chunk_size=0x100)
+    assert chunks == [0x100, 0x200, 0x300]  # stopped in the fourth of 24 chunks
+    monkeypatch.setattr(adapter, "MAX_PATCHES", 200_000)
+    monkeypatch.setattr(adapter, "MAX_TOTAL_BYTES", 100)
+    long_run = bytearray(sample.original)
+    long_run[0x500:0x600] = flip(sample.original[0x500:0x600])
+    other.write_bytes(bytes(long_run))
+    with pytest.raises(adapter.AdapterError, match="differing bytes"):
+        adapter.scan_view(sample.view, PatchManager(), str(other))
+
+
+def test_scan_allows_one_split_run_per_chunk_boundary(sample, monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_PATCHES", 1)
+    sample.raw.write(0x500, flip(sample.original[0x500:0x800]))  # one run split into three pieces
+    (found,) = adapter.scan_view(sample.view, PatchManager(), sample.path, chunk_size=0x100)
+    assert (found.addr, found.file_offset, found.size) == (0x401100, 0x500, 0x300)
+    (whole,) = adapter.scan_view(sample.view, PatchManager(), sample.path)  # one chunk, one run
+    assert whole == found.copy(patch_id=whole.patch_id)
+
+
 # ------------------------------------------------------------------ import
 
 
@@ -497,6 +644,64 @@ def test_import_x64dbg_patches(sample):
     assert (added.addr, added.file_offset, added.original) == (0x401010, 0x410, sample.original[0x410:0x411])
 
 
+def test_import_reports_progress_and_can_be_cancelled(sample):
+    assert issubclass(adapter.ScanCancelled, adapter.Cancelled)
+    patches = [Patch(UNMAPPED, 0x410 + 2 * n, b"", b"\xcc") for n in range(5)]
+    seen = []
+    with pytest.raises(adapter.Cancelled):
+        adapter.import_patches(
+            sample.view,
+            PatchManager(),
+            patches,
+            progress=lambda done, total: seen.append((done, total)),
+            is_cancelled=lambda: len(seen) >= 3,
+        )
+    assert seen == [(0, 5), (1, 5), (2, 5)]
+    assert sample.raw_bytes(0, RAW_SIZE) == sample.original  # the writes were reverted
+    assert adapter.METADATA_KEY not in sample.view.metadata_store
+    seen.clear()
+    summary = adapter.import_patches(sample.view, PatchManager(), patches, progress=lambda d, t: seen.append((d, t)))
+    assert len(summary.added) == 5 and seen == [(n, 5) for n in range(6)]
+
+
+def test_import_refuses_too_many_overlapping_patches(sample):
+    manager = PatchManager()
+    stack = [Patch(UNMAPPED, 0x410, b"", bytes([n])) for n in range(MAX_CLUSTER_SIZE + 1)]
+    with pytest.raises(LedgerError, match=f"more than {MAX_CLUSTER_SIZE} patches would overlap"):
+        adapter.import_patches(sample.view, manager, stack)
+    assert sample.raw_bytes(0, RAW_SIZE) == sample.original and len(manager) == 0
+    assert not sample.view.file.undo_stack and adapter.METADATA_KEY not in sample.view.metadata_store
+    summary = adapter.import_patches(sample.view, manager, stack[:MAX_CLUSTER_SIZE])
+    assert len(summary.added) == MAX_CLUSTER_SIZE
+    again = adapter.import_patches(sample.view, manager, stack[:MAX_CLUSTER_SIZE])  # only duplicates
+    assert again.duplicates == MAX_CLUSTER_SIZE and not again.added
+    with pytest.raises(LedgerError, match="would overlap"):
+        adapter.import_patches(sample.view, manager, stack[MAX_CLUSTER_SIZE:])
+
+
+def test_importing_many_ips_patches_is_fast():
+    raw = bn.FakeBinaryView(bytes(200_000))
+    parsed = IPS.loads(IPS.dumps([Patch(UNMAPPED, 2 * n, b"", b"\x01") for n in range(100_000)]))
+    assert len(parsed) == 100_000
+    began = time.perf_counter()
+    summary = adapter.import_patches(raw, PatchManager(), parsed)
+    assert time.perf_counter() - began < REGRESSION_BOUND
+    assert len(summary.added) == summary.written == 100_000
+    assert raw.read(0, 4) == b"\x01\x00\x01\x00"
+
+
+def test_importing_many_dif_records_with_originals_is_fast():
+    data = bytes(n % 251 for n in range(100_000))
+    raw = bn.FakeBinaryView(data)
+    records = [Patch(UNMAPPED, 2 * n, data[2 * n : 2 * n + 1], bytes([data[2 * n] ^ 0xFF])) for n in range(50_000)]
+    parsed = DIF.loads(DIF.dumps(records))
+    assert len(parsed) == 50_000 and all(patch.original for patch in parsed)
+    began = time.perf_counter()
+    summary = adapter.import_patches(raw, PatchManager(), parsed)
+    assert time.perf_counter() - began < REGRESSION_BOUND
+    assert len(summary.added) == 50_000 and not summary.mismatched
+
+
 # ------------------------------------------------------------------ export
 
 
@@ -548,6 +753,30 @@ def test_export_json_contains_everything(sample, tmp_path):
     assert (summary.exported, summary.skipped) == (4, 0)
     with open(path, "rb") as handle:
         assert JSON.read(handle) == list(manager)
+
+
+def test_export_flags_files_that_patch_ledger_cannot_read_back(sample, tmp_path, monkeypatch):
+    manager = _export_ledger(sample)
+
+    def flagged(fmt) -> bool:
+        path = str(tmp_path / f"out{fmt.extension}")
+        summary = adapter.export_patches(sample.view, manager, fmt, path)
+        return summary.exceeds_import_limits
+
+    assert not any(flagged(fmt) for fmt in (IPS, IPS32, DIF, X64DBG, JSON))
+    monkeypatch.setattr(adapter, "MAX_RECORDS", 2)
+    assert flagged(DIF) and flagged(X64DBG)  # three changed bytes each
+    assert not flagged(IPS) and not flagged(IPS32) and not flagged(JSON)  # two IPS records
+    monkeypatch.setattr(adapter, "MAX_RECORDS", 1)
+    assert flagged(IPS) and flagged(IPS32)
+    monkeypatch.setattr(adapter, "MAX_RECORDS", 100)
+    monkeypatch.setattr(adapter, "MAX_PATCHES", 3)
+    assert flagged(JSON) and not flagged(DIF)  # JSON holds all four patches
+    monkeypatch.setattr(adapter, "MAX_PATCHES", 100)
+    monkeypatch.setattr(adapter, "MAX_INPUT_SIZE", 10)
+    assert flagged(IPS) and flagged(JSON)
+    with open(tmp_path / "out.ips", "rb") as handle:
+        assert IPS.read(handle)  # the file itself is complete and valid
 
 
 def test_export_options(sample):

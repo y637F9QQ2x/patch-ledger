@@ -6,6 +6,7 @@ import contextlib
 import functools
 import json
 import os
+import re
 import threading
 import traceback
 from typing import Any, Callable, Iterator
@@ -15,11 +16,11 @@ import binaryninja as bn
 from . import bn_adapter as adapter
 from .core.address import resolve_from_va
 from .core.errors import LedgerError, PatchLedgerError
-from .core.formats import DIF, IPS, IPS32, JSON, X64DBG, PatchFormat
+from .core.formats import DIF, IPS, IPS32, JSON, X64DBG, PatchFormat, select_module
 from .core.hexutil import parse_hex_bytes
 from .core.manager import PatchManager, ReconcileResult
 from .core.models import MAX_GROUP_LENGTH, MAX_NOTE_LENGTH, UNMAPPED, Patch
-from .core.report import render_markdown, render_text
+from .core.report import MAX_CONFLICT_LINES, render_markdown, render_text
 
 __all__ = ["register"]
 
@@ -90,6 +91,8 @@ _FILTERS = {
     "json": "Patch Ledger JSON (*.json)",
 }
 
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
 _REGISTERED = False
 
 
@@ -131,6 +134,32 @@ def _on_main_thread(func: Callable[[], None]) -> None:
         func()
 
 
+def _ask_on_main_thread(func: Callable[[], Any]) -> Any:
+    """Run a prompt on the main thread from a background task and return its result.
+
+    Exceptions (such as :class:`_Cancelled`) are passed back to the caller.
+    """
+    outcome: list[tuple[bool, Any]] = []
+
+    def call() -> None:
+        try:
+            outcome.append((True, func()))
+        except BaseException as exc:  # handed back to the waiting task below
+            outcome.append((False, exc))
+
+    runner = getattr(bn, "execute_on_main_thread_and_wait", None)
+    if _ui_enabled() and callable(runner):
+        runner(call)
+    else:
+        call()
+    if not outcome:
+        raise _Cancelled()
+    succeeded, value = outcome[0]
+    if not succeeded:
+        raise value
+    return value
+
+
 def _plural(count: int, word: str, suffix: str = "s") -> str:
     return f"{count} {word}{'' if count == 1 else suffix}"
 
@@ -158,8 +187,9 @@ def _ask_text(prompt: str, title: str) -> str:
 
 
 def _choice_label(text: str) -> str:
-    # get_choice_input encodes choices with the 'charmap' codec (Latin-1).
-    return text.encode("latin-1", errors="replace").decode("latin-1")
+    # get_choice_input encodes choices with the 'charmap' codec (Latin-1) into
+    # NUL-terminated strings, so control characters become spaces.
+    return _CONTROL.sub(" ", text.encode("latin-1", errors="replace").decode("latin-1"))
 
 
 def _ask_choice(prompt: str, title: str, labels: list[str]) -> int:
@@ -280,22 +310,115 @@ def _require_patches(manager: PatchManager) -> None:
         raise LedgerError("the ledger is empty")
 
 
+# ------------------------------------------------------- background tasks
+
+
+class _LedgerTask(bn.BackgroundTaskThread):
+    """One command's ledger work, run in the background under the session lock.
+
+    ``work(task)`` runs in :meth:`run`; the lock (acquired by the command) is released
+    when it ends.  Errors are reported like :func:`_command` reports them, and
+    results are posted to the main thread.
+    """
+
+    def __init__(
+        self, bv: Any, title: str, work: Callable[[_LedgerTask], None], lock: threading.Lock
+    ) -> None:
+        super().__init__(initial_progress_text=f"Patch Ledger: {title}", can_cancel=True)
+        self.bv = bv
+        self.title = title
+        self.error: str | None = None
+        self._work = work
+        self._lock = lock
+        self._released = False
+        self._release_guard = threading.Lock()
+        self._percent = -1
+
+    def _release_lock(self) -> None:
+        with self._release_guard:
+            if self._released:
+                return
+            self._released = True
+        self._lock.release()
+
+    def run(self) -> None:
+        try:
+            self._work(self)
+        except _Cancelled:
+            pass
+        except adapter.Cancelled:
+            adapter.get_logger(self.bv).log_info(f"{self.title} cancelled")
+        except (PatchLedgerError, OSError) as exc:
+            self.error = str(exc)
+            self.notify(f"{self.title}: {exc}", error=True)
+        except Exception as exc:
+            self.error = str(exc)
+            adapter.get_logger(self.bv).log_error(f"{self.title} failed:\n{traceback.format_exc()}")
+            self.notify(f"{self.title} failed unexpectedly: {exc}", error=True)
+        finally:
+            self._release_lock()
+
+    def is_cancelled(self) -> bool:
+        return bool(self.cancelled)
+
+    def check_cancelled(self) -> None:
+        """Raise :class:`adapter.Cancelled` when the user cancelled the task."""
+        if self.is_cancelled():
+            raise adapter.Cancelled(f"{self.title} cancelled")
+
+    def report_progress(self, done: int, total: int) -> None:
+        percent = done * 100 // max(total, 1)
+        if percent != self._percent:
+            self._percent = percent
+            self.progress = f"Patch Ledger: {self.title} ({percent}%)"
+
+    def notify(self, text: str, *, error: bool = False) -> None:
+        _on_main_thread(lambda: _message(self.bv, self.title, text, error=error))
+
+
+def _launch(bv: Any, create: Callable[[threading.Lock], Any]) -> None:
+    """Acquire the session lock without waiting and start the task ``create`` makes;
+    the task releases the lock when it ends."""
+    lock = adapter.session_lock(bv)
+    if not lock.acquire(blocking=False):
+        raise _Busy()
+    task: Any = None
+    try:
+        task = create(lock)
+        task.start()
+    except BaseException:
+        if task is None:
+            lock.release()
+        else:
+            task._release_lock()
+        raise
+
+
+def _in_background(bv: Any, title: str, work: Callable[[_LedgerTask], None]) -> None:
+    _launch(bv, lambda lock: _LedgerTask(bv, title, work, lock))
+
+
 # ------------------------------------------------------------------ commands
 
 
 @_command("Show Ledger")
 def show_ledger(bv: Any) -> None:
-    with _exclusive(bv):
+    def work(task: _LedgerTask) -> None:
         manager, sync = _synced(bv)
-    patches = list(manager)
-    title = f"{TITLE}: {adapter.default_module_name(bv)}"
-    options: dict[str, Any] = {
-        "title": title,
-        "drifted": set(sync.drifted),
-        "unreadable": set(sync.unreadable),
-        "conflicts": manager.detect_conflicts(),
-    }
-    bn.show_markdown_report(title, render_markdown(patches, **options), render_text(patches, **options))
+        task.check_cancelled()
+        patches = list(manager)
+        title = f"{TITLE}: {adapter.default_module_name(bv)}"
+        options: dict[str, Any] = {
+            "title": title,
+            "drifted": set(sync.drifted),
+            "unreadable": set(sync.unreadable),
+            "conflicts": manager.detect_conflicts(limit=MAX_CONFLICT_LINES + 1),
+        }
+        markdown = render_markdown(patches, **options)
+        text = render_text(patches, **options)
+        _on_main_thread(lambda: bn.show_markdown_report(title, markdown, text))
+
+    _in_background(bv, "Show Ledger", work)
 
 
 class _ScanTask(bn.BackgroundTaskThread):
@@ -345,6 +468,7 @@ class _ScanTask(bn.BackgroundTaskThread):
             is_cancelled=lambda: bool(self.cancelled),
         )
         if found:
+            manager.check_cluster_size(found)
             manager.add_many(found)
             adapter.save_ledger(self.bv, manager)
         self.found = found
@@ -365,24 +489,15 @@ class _ScanTask(bn.BackgroundTaskThread):
 
 
 def _start_scan(bv: Any, path: str) -> None:
-    lock = adapter.session_lock(bv)
-    if not lock.acquire(blocking=False):
-        raise _Busy()
-    task: _ScanTask | None = None
-    try:
-        task = _ScanTask(bv, path, lock)
-        task.start()
-    except BaseException:
-        if task is None:
-            lock.release()
-        else:
-            task._release_lock()
-        raise
+    _launch(bv, lambda lock: _ScanTask(bv, path, lock))
 
 
 @_command("Scan for Untracked Patches")
 def scan_for_patches(bv: Any) -> None:
     path = adapter.original_file_path(bv)
+    # The path comes from the analysis database, which may have been made elsewhere.
+    if path is not None and _ui_enabled() and not _confirm("Patch Ledger: Scan", f"Compare with {path}?"):
+        path = None
     if path is None:
         path = _ask_open("Select the unmodified original file", "All Files (*)")
     _start_scan(bv, path)
@@ -407,6 +522,7 @@ def patch_bytes_here(bv: Any, addr: int) -> None:
         if original == data:
             raise LedgerError(f"the bytes at {addr:#x} already have these values")
         pieces = resolve_from_va([Patch(addr, UNMAPPED, original, data)], adapter.segments_of(bv))
+        manager.check_cluster_size(pieces)
         adapter.commit(bv, manager, manager.add_many(pieces))
     adapter.get_logger(bv).log_info(f"patched {_plural(len(data), 'byte')} at {addr:#x}")
 
@@ -469,7 +585,7 @@ def set_note_here(bv: Any, addr: int) -> None:
 
 @_command("Toggle Group")
 def toggle_group(bv: Any) -> None:
-    with _exclusive(bv):
+    def work(task: _LedgerTask) -> None:
         manager, _ = _synced(bv)
         groups = manager.groups
         if not groups:
@@ -481,17 +597,26 @@ def toggle_group(bv: Any) -> None:
             enabled = sum(1 for patch in members if patch.enabled)
             state = "enabled" if enabled == len(members) else "disabled" if not enabled else "mixed"
             labels.append(f"{name} ({_plural(len(members), 'patch', 'es')}, {state})")
-        name = names[_ask_choice("Group to toggle:", "Patch Ledger: Toggle Group", labels)]
+        index = _ask_on_main_thread(
+            lambda: _ask_choice("Group to toggle:", "Patch Ledger: Toggle Group", labels)
+        )
+        name = names[index]
+        task.check_cancelled()
         adapter.commit(bv, manager, manager.toggle_group(name))
-    adapter.get_logger(bv).log_info(f"toggled group {name!r}")
+        adapter.get_logger(bv).log_info(f"toggled group {name!r}")
+
+    _in_background(bv, "Toggle Group", work)
 
 
 def _set_all(bv: Any, enabled: bool) -> None:
-    with _exclusive(bv):
+    def work(task: _LedgerTask) -> None:
         manager, _ = _synced(bv)
         _require_patches(manager)
+        task.check_cancelled()
         adapter.commit(bv, manager, manager.set_all(enabled))
-    adapter.get_logger(bv).log_info(f"{'enabled' if enabled else 'disabled'} all patches")
+        adapter.get_logger(bv).log_info(f"{'enabled' if enabled else 'disabled'} all patches")
+
+    _in_background(bv, "Enable All Patches" if enabled else "Disable All Patches", work)
 
 
 @_command("Enable All Patches")
@@ -506,44 +631,49 @@ def disable_all(bv: Any) -> None:
 
 @_command("Revert All Patches")
 def revert_all(bv: Any) -> None:
-    with _exclusive(bv):
+    def work(task: _LedgerTask) -> None:
         manager, _ = _synced(bv)
         _require_patches(manager)
         question = (
             f"Restore the original bytes of all {_plural(len(manager), 'patch', 'es')} "
             "and clear the ledger?"
         )
-        if not _confirm("Patch Ledger: Revert All Patches", question):
+        if not _ask_on_main_thread(lambda: _confirm("Patch Ledger: Revert All Patches", question)):
             raise _Cancelled()
+        task.check_cancelled()
         adapter.commit(bv, manager, manager.revert_all())
-    adapter.get_logger(bv).log_info("reverted all patches")
+        adapter.get_logger(bv).log_info("reverted all patches")
+
+    _in_background(bv, "Revert All Patches", work)
 
 
 def _export_command(fmt: PatchFormat) -> Callable[[Any], None]:
     label = _LABELS[fmt.name]
+    title = f"Export {label}"
 
-    @_command(f"Export {label}")
+    @_command(title)
     def export(bv: Any) -> None:
         default_name = os.path.splitext(adapter.default_module_name(bv))[0] + fmt.extension
         path = _ask_save(f"Export patches as {label}", _FILTERS[fmt.name], default_name)
-        with _exclusive(bv):
+        enabled_only = _setting(SETTING_EXPORT_ENABLED_ONLY, True)
+        rle = _setting(SETTING_IPS_RLE, True)
+
+        def work(task: _LedgerTask) -> None:
             manager, _ = _synced(bv)
             _require_patches(manager)
-            summary = adapter.export_patches(
-                bv,
-                manager,
-                fmt,
-                path,
-                enabled_only=_setting(SETTING_EXPORT_ENABLED_ONLY, True),
-                rle=_setting(SETTING_IPS_RLE, True),
-            )
-        text = f"Exported {_plural(summary.exported, 'patch', 'es')} to {summary.path}."
-        if summary.skipped:
-            text += (
-                f" {_plural(summary.skipped, 'patch', 'es')} skipped because {label} cannot "
-                "represent them (missing file offset, address or original bytes)."
-            )
-        _message(bv, f"Export {label}", text)
+            task.check_cancelled()
+            summary = adapter.export_patches(bv, manager, fmt, path, enabled_only=enabled_only, rle=rle)
+            text = f"Exported {_plural(summary.exported, 'patch', 'es')} to {summary.path}."
+            if summary.skipped:
+                text += (
+                    f" {_plural(summary.skipped, 'patch', 'es')} skipped because {label} cannot "
+                    "represent them (missing file offset, address or original bytes)."
+                )
+            if summary.exceeds_import_limits:
+                text += " Patch Ledger cannot import this file back (it exceeds the import limits)."
+            task.notify(text)
+
+        _in_background(bv, title, work)
 
     export.__name__ = f"export_{fmt.name}"
     return export
@@ -566,48 +696,61 @@ def _choose_module(bv: Any, names: list[str]) -> str | None:
     return names[index]
 
 
+def _read_patches(bv: Any, fmt: PatchFormat, path: str) -> list[Patch]:
+    """Read and parse a patch file (x64dbg files are parsed once; the module is asked
+    for on the main thread when the choice is not obvious)."""
+    data = adapter.read_patch_file(path)
+    if fmt.name != "x64dbg":
+        return fmt.loads(data)
+    modules = X64DBG.loads_modules(data)
+    module = _ask_on_main_thread(lambda: _choose_module(bv, list(modules)))
+    return X64DBG.rebase(select_module(modules, module), adapter.image_base_of(bv))
+
+
 def _import_command(fmt: PatchFormat) -> Callable[[Any], None]:
     label = _LABELS[fmt.name]
+    title = f"Import {label}"
 
-    @_command(f"Import {label}")
+    @_command(title)
     def do_import(bv: Any) -> None:
         path = _ask_open(f"Import a {label} patch file", f"{_FILTERS[fmt.name]};;All Files (*)")
-        data = adapter.read_patch_file(path)
-        if fmt.name == "x64dbg":
-            module = _choose_module(bv, list(X64DBG.loads_modules(data)))
-            patches = [] if module is None else X64DBG.loads(
-                data, image_base=adapter.image_base_of(bv), module=module
-            )
-        else:
-            patches = fmt.loads(data)
-        if not patches:
-            raise LedgerError(f"{os.path.basename(path)} contains no patches")
-        with _exclusive(bv):
+        apply = _setting(SETTING_APPLY_ON_IMPORT, True)
+        verify_original = _setting(SETTING_VERIFY_ON_IMPORT, True)
+
+        def work(task: _LedgerTask) -> None:
+            patches = _read_patches(bv, fmt, path)
+            if not patches:
+                raise LedgerError(f"{os.path.basename(path)} contains no patches")
+            task.check_cancelled()
             manager, _ = _synced(bv)
             summary = adapter.import_patches(
                 bv,
                 manager,
                 patches,
-                apply=_setting(SETTING_APPLY_ON_IMPORT, True),
-                verify_original=_setting(SETTING_VERIFY_ON_IMPORT, True),
+                apply=apply,
+                verify_original=verify_original,
+                progress=task.report_progress,
+                is_cancelled=task.is_cancelled,
             )
-        lines = [
-            f"Imported {_plural(len(summary.added), 'patch', 'es')} from {os.path.basename(path)} "
-            f"({summary.written} written, {summary.already_applied} already present)."
-        ]
-        if summary.duplicates:
-            lines.append(f"{_plural(summary.duplicates, 'duplicate')} of tracked patches skipped.")
-        if summary.mismatched:
-            lines.append(
-                f"{_plural(len(summary.mismatched), 'patch', 'es')} skipped because the recorded "
-                "original bytes do not match the view."
-            )
-        if summary.unreadable:
-            lines.append(
-                f"{_plural(len(summary.unreadable), 'patch', 'es')} skipped because the bytes "
-                "could not be read."
-            )
-        _message(bv, f"Import {label}", "\n".join(lines))
+            lines = [
+                f"Imported {_plural(len(summary.added), 'patch', 'es')} from {os.path.basename(path)} "
+                f"({summary.written} written, {summary.already_applied} already present)."
+            ]
+            if summary.duplicates:
+                lines.append(f"{_plural(summary.duplicates, 'duplicate')} of tracked patches skipped.")
+            if summary.mismatched:
+                lines.append(
+                    f"{_plural(len(summary.mismatched), 'patch', 'es')} skipped because the recorded "
+                    "original bytes do not match the view."
+                )
+            if summary.unreadable:
+                lines.append(
+                    f"{_plural(len(summary.unreadable), 'patch', 'es')} skipped because the bytes "
+                    "could not be read."
+                )
+            task.notify("\n".join(lines))
+
+        _in_background(bv, title, work)
 
     do_import.__name__ = f"import_{fmt.name}"
     return do_import
@@ -723,7 +866,8 @@ def _register_settings() -> None:
     settings = bn.Settings()
     settings.register_group(SETTINGS_GROUP, TITLE)
     for key, properties in SETTINGS:
-        if not settings.register_setting(key, json.dumps(properties)):
+        # Registering a key again (after a reload) fails although the setting exists.
+        if not settings.register_setting(key, json.dumps(properties)) and not settings.contains(key):
             adapter.get_logger().log_warn(f"could not register setting {key}")
 
 

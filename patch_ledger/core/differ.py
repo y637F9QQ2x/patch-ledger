@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Iterable, Sequence
 
+from .errors import LedgerError
 from .models import ADDRESS_LIMIT, MAX_NOTE_LENGTH, UNMAPPED, Patch
 
 __all__ = ["apply_patches", "coalesce", "diff_bytes", "merge_runs"]
@@ -33,12 +34,15 @@ def diff_bytes(
     base_addr: int = 0,
     *,
     base_offset: int = 0,
+    max_patches: int | None = None,
 ) -> list[Patch]:
     """Return one :class:`Patch` per maximal run of differing bytes.
 
     Byte ``i`` of the buffers is placed at virtual address ``base_addr + i`` and file
     offset ``base_offset + i``.  Either base may be :data:`UNMAPPED` (but not both) to
     produce patches without that location.  Both buffers must have the same length.
+    With ``max_patches``, :class:`~.errors.LedgerError` is raised as soon as more than
+    that many runs would be returned.
     """
     old = _as_buffer(original, "original")
     new = _as_buffer(modified, "modified")
@@ -52,6 +56,8 @@ def diff_bytes(
     patches: list[Patch] = []
 
     def emit(start: int, end: int) -> None:
+        if max_patches is not None and len(patches) >= max_patches:
+            raise LedgerError(f"more than {max_patches} differing runs")
         patches.append(
             Patch(
                 addr=UNMAPPED if base_addr == UNMAPPED else base_addr + start,

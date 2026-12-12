@@ -13,19 +13,28 @@ it is known, otherwise by virtual address.
 
 from __future__ import annotations
 
+import bisect
+import heapq
 import itertools
-import re
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Iterator
 
 from .address import split_file_range, split_va_range
 from .errors import LedgerError, UnknownPatchError
-from .formats import patches_from_json, patches_to_json
+from .formats import MAX_PATCHES, MAX_TOTAL_BYTES, patches_from_json, patches_to_json
 from .models import UNMAPPED, Patch, Segment, WriteOp, new_patch_id
 
-__all__ = ["PatchManager", "ReconcileResult", "detect_conflicts"]
+__all__ = [
+    "MAX_CLUSTER_SIZE",
+    "CoverageIndex",
+    "PatchManager",
+    "ReconcileResult",
+    "detect_conflicts",
+    "layer_key",
+]
 
-_ONES = re.compile(rb"\x01+")
+MAX_CLUSTER_SIZE = 64
+"""Most patches that commands let overlap in one cluster (see :meth:`PatchManager.check_cluster_size`)."""
 
 _SEARCH_LIMIT = 10
 """Most readable patches of one overlap cluster whose flags reconcile searches exhaustively."""
@@ -36,6 +45,17 @@ def _canon(patch: Patch) -> tuple[str, int]:
     if patch.file_offset != UNMAPPED:
         return "file", patch.file_offset
     return "va", patch.addr
+
+
+def layer_key(patch: Patch) -> tuple[str, int, bytes]:
+    """Layering space, start and patched bytes of ``patch``.
+
+    Two patches have equal keys exactly when :meth:`PatchManager.find_same` would
+    match them (equal patched bytes imply equal sizes), so a set of keys finds
+    duplicates in constant time.
+    """
+    space, start = _canon(patch)
+    return space, start, patch.patched
 
 
 def _describe(patch: Patch) -> str:
@@ -52,14 +72,19 @@ def _all_set(first: bytearray, second: bytearray) -> bool:
     return b"\x00" not in merged.to_bytes(len(first), "little")
 
 
-def detect_conflicts(patches: Iterable[Patch]) -> list[tuple[Patch, Patch]]:
+def detect_conflicts(
+    patches: Iterable[Patch], *, limit: int | None = None
+) -> list[tuple[Patch, Patch]]:
     """Return every pair of patches whose virtual-address or file-offset ranges overlap.
 
     Pairs are ordered ``(earlier, later)`` by input position and sorted.  Touching
-    ranges do not conflict.
+    ranges do not conflict.  With ``limit``, collecting stops as soon as that many
+    distinct pairs were found (so at most ``limit`` pairs are returned).
     """
     items = list(patches)
     pairs: set[tuple[int, int]] = set()
+    if limit is not None and limit <= 0:
+        return []
     for attribute in ("addr", "file_offset"):
         entries: list[tuple[int, int, int]] = []
         for index, patch in enumerate(items):
@@ -67,13 +92,73 @@ def detect_conflicts(patches: Iterable[Patch]) -> list[tuple[Patch, Patch]]:
             if start != UNMAPPED:
                 entries.append((start, start + patch.size, index))
         entries.sort()
-        active: list[tuple[int, int]] = []
+        active: list[tuple[int, int]] = []  # heap of (end, index)
         for start, end, index in entries:
-            active = [entry for entry in active if entry[0] > start]
+            while active and active[0][0] <= start:
+                heapq.heappop(active)
             for _, other in active:
                 pairs.add((min(other, index), max(other, index)))
-            active.append((end, index))
+                if limit is not None and len(pairs) >= limit:
+                    return [(items[first], items[second]) for first, second in sorted(pairs)]
+            heapq.heappush(active, (end, index))
     return [(items[first], items[second]) for first, second in sorted(pairs)]
+
+
+class CoverageIndex:
+    """Union of the ranges covered by a set of patches, per layering space.
+
+    The covered ranges are kept as sorted, disjoint, non-touching intervals, so
+    :meth:`mask` gives the same result as :meth:`PatchManager.coverage` for a patch
+    that is not in the set, without looking at every patch.
+    """
+
+    def __init__(self, patches: Iterable[Patch] = ()) -> None:
+        ranges: dict[str, list[tuple[int, int]]] = {}
+        for patch in patches:
+            space, start = _canon(patch)
+            ranges.setdefault(space, []).append((start, start + patch.size))
+        self._starts: dict[str, list[int]] = {}
+        self._ends: dict[str, list[int]] = {}
+        for space, items in ranges.items():
+            items.sort()
+            starts: list[int] = []
+            ends: list[int] = []
+            for start, end in items:
+                if starts and start <= ends[-1]:
+                    ends[-1] = max(ends[-1], end)
+                else:
+                    starts.append(start)
+                    ends.append(end)
+            self._starts[space] = starts
+            self._ends[space] = ends
+
+    def mask(self, patch: Patch) -> bytearray:
+        """0/1 mask over ``patch``'s range: 1 where a patch of the set covers the byte."""
+        space, start = _canon(patch)
+        end = start + patch.size
+        mask = bytearray(patch.size)
+        starts = self._starts.get(space, [])
+        ends = self._ends.get(space, [])
+        index = bisect.bisect_right(ends, start)
+        while index < len(starts) and starts[index] < end:
+            low, high = max(start, starts[index]), min(end, ends[index])
+            mask[low - start : high - start] = b"\x01" * (high - low)
+            index += 1
+        return mask
+
+    def add(self, patch: Patch) -> None:
+        """Add ``patch``'s range to the covered ranges."""
+        space, start = _canon(patch)
+        end = start + patch.size
+        starts = self._starts.setdefault(space, [])
+        ends = self._ends.setdefault(space, [])
+        first = bisect.bisect_left(ends, start)  # first interval that reaches ``start``
+        last = bisect.bisect_right(starts, end)  # intervals from ``first`` up to here touch
+        if first < last:
+            start = min(start, starts[first])
+            end = max(end, ends[last - 1])
+        starts[first:last] = [start]
+        ends[first:last] = [end]
 
 
 @dataclass
@@ -164,8 +249,36 @@ class PatchManager:
                 return existing
         return None
 
-    def detect_conflicts(self) -> list[tuple[Patch, Patch]]:
-        return detect_conflicts(self._patches.values())
+    def detect_conflicts(self, *, limit: int | None = None) -> list[tuple[Patch, Patch]]:
+        return detect_conflicts(self._patches.values(), limit=limit)
+
+    def largest_cluster(self, extra: Iterable[Patch] = ()) -> int:
+        """Number of patches in the largest overlap cluster of the tracked patches plus
+        ``extra`` (compared in their layering space; a patch on its own counts as 1)."""
+        return self._largest_cluster(extra)[0]
+
+    def check_cluster_size(self, extra: Iterable[Patch] = ()) -> None:
+        """Raise :class:`LedgerError` when adding ``extra`` would let more than
+        :data:`MAX_CLUSTER_SIZE` patches overlap in one cluster."""
+        size, first = self._largest_cluster(extra)
+        if size > MAX_CLUSTER_SIZE and first is not None:
+            raise LedgerError(
+                f"more than {MAX_CLUSTER_SIZE} patches would overlap at {_describe(first)}"
+            )
+
+    def check_capacity(self) -> None:
+        """Raise :class:`LedgerError` when the ledger exceeds the limits applied when it
+        is loaded again (:data:`~.formats.MAX_PATCHES` patches and
+        :data:`~.formats.MAX_TOTAL_BYTES` patched bytes)."""
+        if len(self._patches) > MAX_PATCHES:
+            raise LedgerError(
+                f"the ledger can hold at most {MAX_PATCHES} patches; this change was not applied"
+            )
+        if sum(patch.size for patch in self._patches.values()) > MAX_TOTAL_BYTES:
+            raise LedgerError(
+                f"the ledger can hold at most {MAX_TOTAL_BYTES} patched bytes; "
+                "this change was not applied"
+            )
 
     def coverage(self, patch: Patch) -> bytearray:
         """0/1 mask over ``patch``'s range: 1 where another tracked patch covers the
@@ -237,16 +350,16 @@ class PatchManager:
     def add_many(self, patches: Iterable[Patch], *, renumber: bool = False) -> list[WriteOp]:
         """Add patches atomically.  Duplicate ids raise unless ``renumber`` is set,
         in which case colliding patches are stored as copies with fresh ids."""
-        taken = set(self._patches)
+        batch: set[str] = set()
         prepared: list[Patch] = []
         for patch in patches:
             if not isinstance(patch, Patch):
                 raise TypeError(f"expected Patch, got {type(patch).__name__}")
-            if patch.patch_id in taken:
+            if patch.patch_id in self._patches or patch.patch_id in batch:
                 if not renumber:
                     raise LedgerError(f"duplicate patch id {patch.patch_id!r}")
                 patch = patch.copy(patch_id=new_patch_id())
-            taken.add(patch.patch_id)
+            batch.add(patch.patch_id)
             prepared.append(patch)
         ops: list[WriteOp] = []
         for patch in prepared:
@@ -262,8 +375,7 @@ class PatchManager:
         handed over to them, so disabling those later restores the true originals.
         """
         patch = self.get(patch_id)
-        self._hand_over_base(patch)
-        del self._patches[patch_id]
+        self._remove_many([patch.patch_id])
         return patch
 
     def set_enabled(self, patch_id: str, enabled: bool) -> list[WriteOp]:
@@ -305,8 +417,7 @@ class PatchManager:
     def revert_group(self, group: str) -> list[WriteOp]:
         members = self._members_or_raise(group)
         ops = self._set_flags({patch.patch_id: False for patch in members})
-        for patch in members:
-            self.remove(patch.patch_id)
+        self._remove_many(patch.patch_id for patch in members)
         return ops
 
     def revert_all(self) -> list[WriteOp]:
@@ -423,8 +534,13 @@ class PatchManager:
 
     @classmethod
     def from_json(cls, text: str) -> PatchManager:
-        """Inverse of :meth:`to_json`; raises :class:`~.errors.ParseError` when invalid."""
-        return cls(patches_from_json(text))
+        """Inverse of :meth:`to_json`; raises :class:`~.errors.ParseError` when invalid.
+
+        The text is already in memory, so only the patch count and patched-byte limits
+        are applied, not the input size limit for files: every ledger that passes
+        :meth:`check_capacity` can be loaded again.
+        """
+        return cls(patches_from_json(text, max_chars=None))
 
     def copy(self) -> PatchManager:
         """Deep copy (patch objects are copied, ids are kept)."""
@@ -494,6 +610,55 @@ class PatchManager:
                     reach = entry[1]
             flush(cluster)
         return index
+
+    def _largest_cluster(self, extra: Iterable[Patch]) -> tuple[int, Patch | None]:
+        """Size and lowest patch of the largest overlap cluster (same sweep as
+        :meth:`_clusters`) over the tracked patches plus ``extra``."""
+        spaces: dict[str, list[tuple[int, int, Patch]]] = {}
+        for patch in itertools.chain(self._patches.values(), extra):
+            if not isinstance(patch, Patch):
+                raise TypeError(f"expected Patch, got {type(patch).__name__}")
+            space, start = _canon(patch)
+            spaces.setdefault(space, []).append((start, start + patch.size, patch))
+        best: tuple[int, Patch | None] = (0, None)
+        for entries in spaces.values():
+            entries.sort(key=lambda entry: entry[0])
+            count = 0
+            reach = 0
+            first: Patch | None = None
+            for start, end, patch in entries:
+                if count and start < reach:
+                    count += 1
+                    reach = max(reach, end)
+                else:
+                    count, reach, first = 1, end, patch
+                if count > best[0]:
+                    best = (count, first)
+        return best
+
+    def _remove_many(self, patch_ids: Iterable[str]) -> list[Patch]:
+        """Stop tracking several patches (in the given order), handing over their
+        original bytes as :meth:`remove` does one at a time.
+
+        Only patches overlapping a removed patch can receive its bytes, and those all
+        belong to its overlap cluster, so the clusters are computed once up front
+        (removing patches only shrinks them).
+        """
+        targets: list[Patch] = []
+        seen: set[str] = set()
+        for patch_id in patch_ids:
+            patch = self.get(patch_id)
+            if patch.patch_id not in seen:
+                seen.add(patch.patch_id)
+                targets.append(patch)
+        clusters = self._clusters()
+        position = {patch_id: index for index, patch_id in enumerate(self._patches)}
+        for patch in targets:
+            members = clusters.get(patch.patch_id)
+            if members and patch.original:
+                self._hand_over_base(patch, members, position)
+            del self._patches[patch.patch_id]
+        return targets
 
     def _effective(
         self, patch: Patch, members: list[Patch] | None, flags: dict[str, bool]
@@ -593,33 +758,45 @@ class PatchManager:
                     return True
         return False
 
-    def _hand_over_base(self, patch: Patch) -> None:
+    def _hand_over_base(
+        self, patch: Patch, members: list[Patch], position: dict[str, int]
+    ) -> None:
+        """Give later overlapping layers the original bytes ``patch`` was the base for.
+
+        ``members`` is ``patch``'s overlap cluster in insertion order (it may still list
+        patches that were removed since; they are skipped) and ``position`` maps patch
+        ids to their insertion position.
+        """
         if not patch.original:
             return
         space, start = _canon(patch)
         end = start + patch.size
         pending = bytearray(b"\x01") * patch.size
-        order = list(self._patches)
-        position = order.index(patch.patch_id)
-        for patch_id in order[:position]:
-            other = self._patches[patch_id]
-            other_space, other_start = _canon(other)
-            low, high = max(start, other_start), min(end, other_start + other.size)
-            if other_space == space and low < high:
-                pending[low - start : high - start] = bytes(high - low)
-        for patch_id in order[position + 1 :]:
-            other = self._patches[patch_id]
+        own = position[patch.patch_id]
+        for other in members:
+            if other is patch or self._patches.get(other.patch_id) is not other:
+                continue
             other_space, other_start = _canon(other)
             low, high = max(start, other_start), min(end, other_start + other.size)
             if other_space != space or low >= high:
                 continue
+            if position[other.patch_id] < own:
+                # An earlier layer is the base of these bytes, not this patch.
+                pending[low - start : high - start] = bytes(high - low)
+                continue
             if other.original:
                 updated = bytearray(other.original)
-                for match in _ONES.finditer(pending, low - start, high - start):
-                    first, last = match.span()
-                    updated[first + start - other_start : last + start - other_start] = (
-                        patch.original[first:last]
-                    )
+                shift = start - other_start
+                cursor, stop = low - start, high - start
+                while True:
+                    first = pending.find(1, cursor, stop)
+                    if first < 0:
+                        break
+                    last = pending.find(0, first, stop)
+                    if last < 0:
+                        last = stop
+                    updated[first + shift : last + shift] = patch.original[first:last]
+                    cursor = last
                 other.original = bytes(updated)
             elif (
                 low == other_start

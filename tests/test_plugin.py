@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import os
+import time
 
 import binaryninja as bn
 import pytest
 
 from patch_ledger import bn_adapter as adapter
 from patch_ledger import plugin
+from patch_ledger.core import formats
+from patch_ledger.core import manager as manager_module
 from patch_ledger.core.formats import DIF, FORMATS, IPS, JSON, X64DBG
+from patch_ledger.core.manager import MAX_CLUSTER_SIZE
 from patch_ledger.core.models import UNMAPPED, Patch
+from patch_ledger.core.report import MAX_CONFLICT_LINES
 
 RAW_SIZE = 0x1800
+REGRESSION_BOUND = 30.0
+"""Seconds; only catches algorithmic regressions."""
 
 
 @pytest.fixture(autouse=True)
@@ -39,6 +46,11 @@ def error_texts() -> list[str]:
 
 def info_texts() -> list[str]:
     return [box["text"] for box in bn.message_boxes if box["icon"] == bn.MessageBoxIcon.InformationIcon]
+
+
+def confirm_next() -> None:
+    """Answer the next Yes/No question (such as 'Compare with <stored path>?') with Yes."""
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
 
 
 # ----------------------------------------------------------------- table
@@ -271,6 +283,7 @@ def test_show_ledger_marks_modified_bytes(sample):
 def test_scan_for_untracked_patches(sample):
     sample.raw.write(0x410, flip(sample.original[0x410:0x412]))
     sample.raw.write(0x1700, flip(sample.original[0x1700:0x1701]))
+    confirm_next()
     plugin.scan_for_patches(sample.view)
     (task,) = bn.BackgroundTaskThread.started
     assert isinstance(task, plugin._ScanTask) and task.can_cancel and task.finished
@@ -283,6 +296,7 @@ def test_scan_for_untracked_patches(sample):
     lock = adapter.session_lock(sample.view)
     assert lock.acquire(blocking=False)
     lock.release()
+    confirm_next()
     plugin.scan_for_patches(sample.view)
     assert info_texts()[-1] == "Found 0 untracked patches (0 bytes) compared with sample.exe."
     assert len(ledger(sample)) == 2
@@ -326,6 +340,7 @@ def test_scan_unexpected_error(sample, monkeypatch):
         raise RuntimeError("kaboom")
 
     monkeypatch.setattr(adapter, "scan_view", explode)
+    confirm_next()
     plugin.scan_for_patches(sample.view)
     assert "failed unexpectedly: kaboom" in error_texts()[-1]
     assert bn.log.find("error", "Traceback")
@@ -337,10 +352,12 @@ def test_scan_can_be_cancelled(sample, monkeypatch):
     monkeypatch.setattr(adapter, "SCAN_CHUNK", 0x100)
     bn.BackgroundTaskThread.cancel_after_updates = 2
     sample.raw.write(0x1700, flip(sample.original[0x1700:0x1701]))
+    confirm_next()
     plugin.scan_for_patches(sample.view)
     (task,) = bn.BackgroundTaskThread.started
     assert task.cancelled and task.found is None and task.error is None
-    assert ledger(sample) == [] and not bn.message_boxes
+    # The only message box is the question before the scan: nothing is reported.
+    assert ledger(sample) == [] and [box["icon"] for box in bn.message_boxes] == [bn.MessageBoxIcon.QuestionIcon]
     assert bn.log.find("info", "scan cancelled")
     assert adapter.session_lock(sample.view).acquire(blocking=False)
     adapter.session_lock(sample.view).release()
@@ -351,6 +368,7 @@ def test_scan_task_start_failure_releases_the_lock(sample, monkeypatch):
         raise RuntimeError("no threads")
 
     monkeypatch.setattr(plugin._ScanTask, "start", refuse)
+    confirm_next()
     plugin.scan_for_patches(sample.view)
     assert "failed unexpectedly: no threads" in error_texts()[-1]
     lock = adapter.session_lock(sample.view)
@@ -361,7 +379,9 @@ def test_scan_task_start_failure_releases_the_lock(sample, monkeypatch):
         raise RuntimeError("no task")
 
     monkeypatch.setattr(plugin._ScanTask, "__init__", broken_init)
+    confirm_next()
     plugin.scan_for_patches(sample.view)
+    assert "failed unexpectedly: no task" in error_texts()[-1]
     assert lock.acquire(blocking=False)
     lock.release()
 
@@ -375,6 +395,7 @@ def test_busy_session(sample):
     lock.acquire()
     try:
         plugin.toggle_patch_here(sample.view, 0x401010)
+        confirm_next()
         plugin.scan_for_patches(sample.view)
     finally:
         lock.release()
@@ -656,3 +677,265 @@ def test_json_round_trip_keeps_a_patch_stacked_on_its_disabled_twin(sample, tmp_
     plugin.IMPORT_COMMANDS["json"](sample.view)  # importing the same file again adds nothing
     assert "2 duplicates of tracked patches skipped." in info_texts()[-1]
     assert len(ledger(sample)) == 2
+
+
+# ------------------------------------------------------- background tasks
+
+
+def _prepare_heavy(sample, tmp_path, command: str):
+    """Set up ``command`` and return the callable that runs it."""
+    _two_patches(sample)
+    bn.queue_answers("get_text_line_input", "g")
+    plugin.set_group_here(sample.view, 0x401010)
+    kind, _, name = command.partition(":")
+    if kind == "export":
+        bn.queue_answers("get_save_filename_input", str(tmp_path / f"out{FORMATS[name].extension}"))
+        return plugin.EXPORT_COMMANDS[name]
+    if kind == "import":
+        path = str(tmp_path / f"in{FORMATS[name].extension}")
+        bn.queue_answers("get_save_filename_input", path)
+        plugin.EXPORT_COMMANDS[name](sample.view)
+        bn.queue_answers("get_open_filename_input", path)
+        return plugin.IMPORT_COMMANDS[name]
+    if kind == "toggle_group":
+        bn.queue_answers("get_choice_input", 0)
+    if kind == "revert_all":
+        confirm_next()
+    return {
+        "show": plugin.show_ledger,
+        "enable_all": plugin.enable_all,
+        "disable_all": plugin.disable_all,
+        "toggle_group": plugin.toggle_group,
+        "revert_all": plugin.revert_all,
+    }[kind]
+
+
+HEAVY_COMMANDS = ["show", "enable_all", "disable_all", "toggle_group", "revert_all"] + [
+    f"{kind}:{name}" for kind in ("export", "import") for name in FORMAT_NAMES
+]
+
+
+@pytest.mark.parametrize("command", HEAVY_COMMANDS)
+def test_heavy_commands_run_as_one_cancellable_background_task(sample, tmp_path, command):
+    action = _prepare_heavy(sample, tmp_path, command)
+    bn.BackgroundTaskThread.started.clear()
+    action(sample.view)
+    (task,) = bn.BackgroundTaskThread.started
+    assert isinstance(task, plugin._LedgerTask)
+    assert task.can_cancel and task.finished and task.error is None and not task.cancelled
+    assert not error_texts()
+    lock = adapter.session_lock(sample.view)
+    assert lock.acquire(blocking=False)
+    lock.release()
+
+
+def test_background_commands_report_a_busy_session(sample, tmp_path):
+    patch_here(sample, 0x401010, b"\x90")
+    path = tmp_path / "x.json"
+    lock = adapter.session_lock(sample.view)
+    lock.acquire()
+    try:
+        plugin.show_ledger(sample.view)
+        plugin.enable_all(sample.view)
+        bn.queue_answers("get_save_filename_input", str(path))
+        plugin.EXPORT_COMMANDS["json"](sample.view)
+        bn.queue_answers("get_open_filename_input", str(path))
+        plugin.IMPORT_COMMANDS["json"](sample.view)
+    finally:
+        lock.release()
+    assert bn.BackgroundTaskThread.started == []
+    assert len([text for text in error_texts() if "still running" in text]) == 4
+    assert not path.exists() and not bn.reports
+
+
+def test_cancelling_an_import_changes_nothing(sample, tmp_path):
+    patch_here(sample, 0x401010, b"\x90")
+    stored = sample.view.metadata_store[adapter.METADATA_KEY]
+    before = sample.raw_bytes(0, RAW_SIZE)
+    path = tmp_path / "many.ips"
+    path.write_bytes(IPS.dumps([Patch(UNMAPPED, 0x500 + 2 * n, b"", b"\xcc") for n in range(20)]))
+    bn.BackgroundTaskThread.cancel_after_updates = 3
+    bn.queue_answers("get_open_filename_input", str(path))
+    plugin.IMPORT_COMMANDS["ips"](sample.view)
+    (task,) = bn.BackgroundTaskThread.started
+    assert task.cancelled and task.error is None
+    assert len(task.progress_history) == 4  # the initial text and three updates
+    assert sample.raw_bytes(0, RAW_SIZE) == before
+    assert sample.view.metadata_store[adapter.METADATA_KEY] == stored
+    assert not bn.message_boxes and bn.log.find("info", "Import IPS cancelled")
+    assert len(sample.view.file.undo_stack) == 1  # only the patch made before the import
+    lock = adapter.session_lock(sample.view)
+    assert lock.acquire(blocking=False)
+    lock.release()
+
+
+def test_x64dbg_files_are_parsed_once(sample, tmp_path, monkeypatch):
+    calls = []
+    real = X64DBG.loads_modules
+
+    def spy(data):
+        calls.append(data)
+        return real(data)
+
+    monkeypatch.setattr(X64DBG, "loads_modules", spy)
+    path = tmp_path / "multi.1337"
+    path.write_text(f">a.dll\n1020:{sample.original[0x420]:02X}->90\n>b.dll\n1030:{sample.original[0x430]:02X}->90\n")
+    bn.queue_answers("get_open_filename_input", str(path))
+    bn.queue_answers("get_choice_input", 1)
+    plugin.IMPORT_COMMANDS["x64dbg"](sample.view)
+    assert len(calls) == 1
+    assert sample.raw_bytes(0x430, 1) == b"\x90" and sample.raw_bytes(0x420, 1) == sample.original[0x420:0x421]
+    single = tmp_path / "single.1337"
+    single.write_text(f">sample.exe\n1040:{sample.original[0x440]:02X}->90\n")
+    bn.queue_answers("get_open_filename_input", str(single))
+    plugin.IMPORT_COMMANDS["x64dbg"](sample.view)
+    assert len(calls) == 2 and sample.raw_bytes(0x440, 1) == b"\x90"
+
+
+# ------------------------------------------------------------- limits
+
+
+def test_an_import_over_the_ledger_capacity_is_refused(sample, tmp_path, monkeypatch):
+    for module in (formats, manager_module):
+        monkeypatch.setattr(module, "MAX_PATCHES", 2)
+    patch_here(sample, 0x401010, b"\x90")
+    stored = sample.view.metadata_store[adapter.METADATA_KEY]
+    before = sample.raw_bytes(0, RAW_SIZE)
+    path = tmp_path / "two.ips"
+    path.write_bytes(IPS.dumps([Patch(UNMAPPED, 0x500, b"", b"\xcc"), Patch(UNMAPPED, 0x600, b"", b"\xcc")]))
+    bn.queue_answers("get_open_filename_input", str(path))
+    plugin.IMPORT_COMMANDS["ips"](sample.view)
+    assert error_texts()[-1] == "Import IPS: the ledger can hold at most 2 patches; this change was not applied"
+    assert sample.raw_bytes(0, RAW_SIZE) == before  # the import's writes were undone
+    assert sample.view.metadata_store[adapter.METADATA_KEY] == stored
+    assert len(ledger(sample)) == 1
+
+
+def _stacked_json(count: int) -> bytes:
+    """``count`` patches on the byte at 0x401010, without original bytes."""
+    return JSON.dumps([Patch(0x401010, 0x410, b"", bytes([value])) for value in range(count)])
+
+
+def test_imports_that_stack_too_many_patches_are_refused(sample, tmp_path):
+    path = tmp_path / "stack.json"
+    path.write_bytes(_stacked_json(MAX_CLUSTER_SIZE + 1))
+    bn.queue_answers("get_open_filename_input", str(path))
+    plugin.IMPORT_COMMANDS["json"](sample.view)
+    assert error_texts()[-1] == f"Import JSON: more than {MAX_CLUSTER_SIZE} patches would overlap at 0x401010"
+    assert sample.raw_bytes(0, RAW_SIZE) == sample.original and ledger(sample) == []
+    assert adapter.METADATA_KEY not in sample.view.metadata_store
+    path.write_bytes(_stacked_json(MAX_CLUSTER_SIZE))
+    bn.queue_answers("get_open_filename_input", str(path))
+    began = time.perf_counter()
+    plugin.IMPORT_COMMANDS["json"](sample.view)
+    plugin.show_ledger(sample.view)
+    assert time.perf_counter() - began < REGRESSION_BOUND
+    assert len(ledger(sample)) == MAX_CLUSTER_SIZE and len(error_texts()) == 1
+    report = bn.reports[-1]
+    assert report["contents"].count(" overlaps ") == MAX_CONFLICT_LINES  # of 2016 pairs
+    assert "- ... further overlapping pairs not listed" in report["contents"]
+    assert "modified" not in report["plaintext"]
+
+
+def test_patch_bytes_refuses_one_layer_too_many(sample):
+    value = sample.original[0x410]
+    for _ in range(MAX_CLUSTER_SIZE):
+        value = (value + 1) % 256
+        patch_here(sample, 0x401010, bytes([value]))
+    assert len(ledger(sample)) == MAX_CLUSTER_SIZE and not error_texts()
+    patch_here(sample, 0x401010, bytes([(value + 1) % 256]))
+    assert error_texts() == [f"Patch Bytes: more than {MAX_CLUSTER_SIZE} patches would overlap at 0x401010"]
+    assert sample.raw_bytes(0x410, 1) == bytes([value]) and len(ledger(sample)) == MAX_CLUSTER_SIZE
+
+
+def test_export_warns_when_patch_ledger_cannot_import_the_file_back(sample, tmp_path, monkeypatch):
+    _two_patches(sample)  # three changed bytes
+    monkeypatch.setattr(adapter, "MAX_RECORDS", 2)
+    path = str(tmp_path / "big.dif")
+    bn.queue_answers("get_save_filename_input", path)
+    plugin.EXPORT_COMMANDS["dif"](sample.view)
+    assert info_texts()[-1] == (
+        f"Exported 2 patches to {path}. "
+        "Patch Ledger cannot import this file back (it exceeds the import limits)."
+    )
+
+
+def test_a_scan_with_too_many_differences_adds_nothing(sample, tmp_path, monkeypatch):
+    monkeypatch.setattr(adapter, "MAX_PATCHES", 10)
+    other = tmp_path / "other.exe"
+    other.write_bytes(bytes(byte ^ 0xFF if index % 2 else byte for index, byte in enumerate(sample.original)))
+    bn.queue_answers("get_open_filename_input", str(other))
+    plugin.scan_against_file(sample.view)
+    assert "is this the unmodified original?" in error_texts()[-1]
+    assert ledger(sample) == [] and adapter.METADATA_KEY not in sample.view.metadata_store
+
+
+# --------------------------------------------------------- stored state
+
+
+def test_a_ledger_from_a_newer_release_is_left_alone(sample):
+    stored = '{"format":"patch-ledger","version":2,"patches":[]}'
+    sample.view.store_metadata(adapter.METADATA_KEY, stored)
+    plugin.show_ledger(sample.view)
+    patch_here(sample, 0x401010, b"\x90")
+    texts = error_texts()
+    assert len(texts) == 2 and all("written by a newer Patch Ledger" in text for text in texts)
+    assert texts[0].startswith("Show Ledger: ") and texts[1].startswith("Patch Bytes: ")
+    assert not bn.reports and sample.raw_bytes(0, RAW_SIZE) == sample.original
+    assert sample.view.metadata_store == {adapter.METADATA_KEY: stored}  # nothing quarantined or replaced
+    assert plugin._has_patches(sample.view) is False
+
+
+def test_show_ledger_survives_unreadable_metadata(sample, monkeypatch):
+    def broken(key):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(sample.view, "query_metadata", broken)
+    plugin.show_ledger(sample.view)
+    assert not error_texts() and len(bn.reports) == 1
+    assert "0 patches" in bn.reports[0]["contents"]
+    assert bn.log.find("error", "RecursionError")
+    assert adapter.CORRUPT_METADATA_KEY not in sample.view.metadata_store
+    assert plugin._has_patches(sample.view) is False
+
+
+def test_group_names_with_control_characters_are_safe_choices(sample):
+    patch_here(sample, 0x401010, b"\x90")
+    manager = adapter.load_ledger(sample.view)
+    (patch,) = manager
+    manager.set_group(patch.patch_id, "a\x00b\nc")
+    adapter.save_ledger(sample.view, manager)
+    bn.queue_answers("get_choice_input", 0)
+    plugin.toggle_group(sample.view)
+    assert bn.interaction_calls[-1][1][2] == ["a b c (1 patch, enabled)"]
+    assert not ledger(sample)[0].enabled
+
+
+# ------------------------------------------------------- scan file choice
+
+
+def test_scan_asks_before_using_the_stored_original_path(sample, tmp_path):
+    sample.raw.write(0x410, flip(sample.original[0x410:0x411]))
+    plugin.scan_for_patches(sample.view)  # "No", then the file prompt is cancelled
+    question = bn.message_boxes[-1]
+    assert question["buttons"] == bn.MessageBoxButtonSet.YesNoButtonSet and sample.path in question["text"]
+    assert bn.interaction_calls[-1][0] == "get_open_filename_input"
+    assert bn.BackgroundTaskThread.started == [] and ledger(sample) == []
+    chosen = tmp_path / "chosen.exe"
+    chosen.write_bytes(sample.original)
+    bn.queue_answers("get_open_filename_input", str(chosen))
+    plugin.scan_for_patches(sample.view)  # "No", then another file is chosen
+    assert bn.BackgroundTaskThread.started[-1].path == str(chosen) and len(ledger(sample)) == 1
+    prompts = len(bn.interaction_calls)
+    confirm_next()
+    plugin.scan_for_patches(sample.view)  # "Yes": the stored path is used
+    assert bn.BackgroundTaskThread.started[-1].path == sample.path
+    assert len(bn.interaction_calls) == prompts  # no file prompt
+
+
+def test_headless_scan_uses_the_stored_path_without_asking(sample):
+    bn.set_ui_enabled(False)
+    plugin.scan_for_patches(sample.view)
+    assert bn.message_boxes == []
+    (task,) = bn.BackgroundTaskThread.started
+    assert task.path == sample.path and task.error is None

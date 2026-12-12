@@ -6,6 +6,7 @@ __all__ = [
     "AddressError",
     "FormatError",
     "LedgerError",
+    "NewerVersionError",
     "ParseError",
     "PatchLedgerError",
     "UnknownPatchError",
@@ -18,6 +19,10 @@ class PatchLedgerError(Exception):
 
 class ParseError(PatchLedgerError, ValueError):
     """Input given to a parser is malformed, truncated or exceeds a hard limit."""
+
+
+class NewerVersionError(ParseError):
+    """A Patch Ledger JSON document uses a format version newer than this release reads."""
 
 
 class FormatError(PatchLedgerError, ValueError):

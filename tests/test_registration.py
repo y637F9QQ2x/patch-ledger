@@ -72,6 +72,34 @@ def test_missing_binaryninja_is_tolerated(package_name, monkeypatch):
     assert bn.PluginCommand.registered == []
 
 
+def test_unrelated_import_error_propagates(package_name, monkeypatch):
+    """A broken module of the plugin itself must not be hidden by the entry point."""
+    monkeypatch.setitem(sys.modules, f"{package_name}.patch_ledger.core.hexutil", None)
+    with pytest.raises(ImportError):
+        _load_root(package_name)
+    assert bn.PluginCommand.registered == []
+
+
+def test_registering_settings_again_does_not_warn(package_name):
+    _load_root(package_name)
+    plugin = _plugin(package_name)
+    plugin._register_settings()  # e.g. after the module was reloaded
+    assert set(bn.Settings.schema) == {key for key, _ in plugin.SETTINGS}
+    assert not bn.log.find("warn")
+
+
+def test_a_second_installation_does_not_warn(package_name):
+    _load_root(package_name)
+    second = "installed_" + uuid.uuid4().hex[:12]
+    try:
+        _load_root(second)  # another copy of the plugin registers the same settings
+        assert sys.modules[f"{second}.patch_ledger.plugin"]._REGISTERED is True
+    finally:
+        for key in [key for key in sys.modules if key == second or key.startswith(second + ".")]:
+            del sys.modules[key]
+    assert not bn.log.find("warn")
+
+
 def test_registered_callbacks_are_guarded(package_name):
     _load_root(package_name)
     for entry in bn.PluginCommand.registered:

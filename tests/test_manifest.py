@@ -62,7 +62,7 @@ def test_version(manifest):
     assert VERSION_RE.fullmatch(version)
     assert SERVER_VERSION_RE.fullmatch(version)
     assert len(version) <= 16 and not version.startswith("v")
-    assert version == "1.0.0" == __version__
+    assert version == "1.0.1" == __version__
 
 
 def test_types(manifest):
@@ -82,6 +82,8 @@ def test_platforms_and_install_instructions(manifest):
     instructions = manifest["installinstructions"]
     assert sorted(instructions) == PLATFORMS
     assert all(isinstance(text, str) and text.strip() for text in instructions.values())
+    for platform in PLATFORMS:
+        assert instructions[platform] == "Install via the Extension Manager (Plugins > Manage Extensions)."
 
 
 def test_name(manifest):
@@ -97,7 +99,29 @@ def test_descriptions(manifest):
     description = manifest["description"]
     assert 0 < len(description) <= 256 and "\n" not in description
     assert description == "Track, group, toggle and export byte patches"
-    assert manifest["longdescription"] == ""  # the Extension Manager then shows README.md
+
+
+def test_longdescription(manifest):
+    """The Extension Manager shows a longdescription of 100+ characters instead of README.md,
+    whose relative [LICENSE](LICENSE) link would not resolve there."""
+    from patch_ledger import plugin
+
+    long = manifest["longdescription"]
+    assert 100 <= len(long) < 4000
+    assert "## Features" in long and "## Usage" in long
+    assert "`Plugins > Patch Ledger`" in long and "`Settings > Patch Ledger`" in long
+    for _, name, _, _, _ in plugin.command_table():
+        leaf = name.rpartition("\\")[2]
+        assert leaf in long, leaf
+    # Only absolute links: relative ones would not resolve in the Extension Manager.
+    assert not re.search(r"\]\((?!https://)", long)
+    # Prior art is credited, without any claim of superiority.
+    for name in ("Lunar IPS", "Floating IPS", "IDA Pro", "x64dbg", "Prior art"):
+        assert name in long, name
+    assert "No code from these projects is used" in long and "not affiliated with or endorsed by" in long
+    lowered = long.lower()
+    for claim in ("first", "the only", "best", "better", "faster", "superior"):
+        assert claim not in lowered, claim
 
 
 def test_license_matches_license_file(manifest):
@@ -150,3 +174,77 @@ def test_pytest_configuration():
     assert "[tool.pytest.ini_options]" in text
     assert 'testpaths = ["tests"]' in text
     assert 'addopts = "--import-mode=importlib -q"' in text
+
+
+def test_coverage_configuration():
+    text = _read("pyproject.toml")
+    assert "[tool.coverage.report]" in text
+    assert 'include = ["patch_ledger/core/*"]' in text
+    assert "fail_under = 90" in text
+    assert "branch = true" in text
+
+
+def test_line_endings_are_normalized_by_git():
+    with open(os.path.join(ROOT, ".gitattributes"), "rb") as handle:
+        assert handle.read() == b"* text=auto eol=lf\n"
+
+
+def test_workflows():
+    ci = _read(".github/workflows/ci.yml")
+    assert "fail-fast: false" in ci
+    assert "os: [ubuntu-latest, windows-latest, macos-latest]" in ci
+    assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
+    assert "python -m coverage run -m pytest tests/" in ci and "python -m coverage report" in ci
+    release = _read(".github/workflows/release.yml")
+    assert "uses: Vector35/plugin_actions@v1" in release
+
+
+def test_readme_hygiene():
+    readme = _read("README.md")
+    assert "Kazuma " + "Matsumoto" not in readme  # the name belongs in LICENSE and plugin.json only
+    lowered = readme.lower()
+    for phrase in ("co-authored" + "-by", "generated " + "with", "anthro" + "pic", "clau" + "de", "chat" + "gpt", "open" + "ai"):
+        assert phrase not in lowered, phrase
+    for prefix in ("c:" + "/users", "c:" + "\\users", "c:" + "/tools", "c:" + "\\tools", "/ho" + "me/", "/Us" + "ers/"):
+        assert prefix.lower() not in lowered, prefix
+    assert readme.rstrip().endswith("MIT, see [LICENSE](LICENSE).")
+
+
+def test_readme_documents_everything():
+    from patch_ledger import plugin
+
+    readme = _read("README.md")
+    for heading in ("## Installation", "## Usage", "## Settings", "## Limitations", "## Prior art", "## Development", "## License"):
+        assert heading in readme, heading
+    for name in (
+        "IDA Pro",
+        "Hex-Rays",
+        "IDA Patcher",
+        "HexRabbit",
+        "BSD-3-Clause",
+        "Patching",
+        "Markus Gaasedelen",
+        "x64dbg",
+        "GPL-3.0",
+        "Lunar IPS",
+        "FuSoYa",
+        "Floating IPS",
+        "Alcaro",
+        "Atmosphère",
+        "GPL-2.0",
+        "keypatch",
+        "lwerdna",
+        "Unlicense",
+    ):
+        assert name in readme, name
+    assert "No code from these projects is used; this implementation follows the public" in readme
+    assert "not affiliated with or endorsed by" in readme
+    prior_art = readme.partition("## Prior art")[2].partition("\n## ")[0]
+    assert "grateful" in prior_art
+    lowered = prior_art.lower()
+    for claim in ("first", "the only", "best", "better", "faster", "superior"):
+        assert claim not in lowered, claim
+    for _, name, _, _, _ in plugin.command_table():
+        assert "Plugins > " + name.replace("\\", " > ") in readme, name
+    for key, properties in plugin.SETTINGS:
+        assert f"`{key}`" in readme and properties["title"] in readme, key

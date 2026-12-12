@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import importlib
 import io
 import json
+import os
+import pkgutil
 import random
+import re
+import threading
+import time
 
 import pytest
 
+from patch_ledger import core
 from patch_ledger.core import formats
 from patch_ledger.core.differ import apply_patches
-from patch_ledger.core.errors import FormatError, ParseError
+from patch_ledger.core.errors import FormatError, NewerVersionError, ParseError
 from patch_ledger.core.formats import (
     DIF,
     FORMATS,
@@ -804,3 +811,229 @@ class TestRegistry:
             DIF.loads(5)
         with pytest.raises(TypeError):
             IPS.loads(5)
+
+    def test_registry_is_read_only(self):
+        with pytest.raises(TypeError):
+            FORMATS["x"] = IPS  # type: ignore[index]
+        assert not isinstance(FORMATS, dict)
+        assert FORMATS["ips"] is IPS and sorted(FORMATS) == ["dif", "ips", "ips32", "json", "x64dbg"]
+
+
+def test_core_modules_keep_no_mutable_module_state():
+    """No module of the core binds a dict, list, set or bytearray at module level."""
+    names = [info.name for info in pkgutil.iter_modules(core.__path__)]
+    assert {"formats", "manager", "report", "differ", "models"} <= set(names)
+    for name in names:
+        module = importlib.import_module(f"patch_ledger.core.{name}")
+        for attribute, value in vars(module).items():
+            if attribute.startswith("__") and attribute.endswith("__"):
+                continue  # __all__, __builtins__, __annotations__, ...
+            assert not isinstance(value, (dict, list, set, bytearray)), f"{name}.{attribute}"
+
+
+# ---------------------------------------------------------------- RLE planning
+
+
+def _reference_runs(data: bytes) -> list[tuple[int, int]]:
+    """The single whole-buffer regex the windowed search replaces."""
+    return [match.span() for match in re.finditer(rb"(.)\1{15,}", data, re.DOTALL)]
+
+
+def _planted(rng: random.Random, size: int, window: int) -> bytes:
+    """Random bytes with runs of 15, 16, 17 and longer bytes, many across window edges."""
+    if rng.random() < 0.3:
+        data = bytearray(rng.choice((0, 1)) for _ in range(size))  # many natural runs
+    else:
+        data = bytearray(rng.getrandbits(8) for _ in range(size))
+    for _ in range(rng.randrange(1, 14)):
+        length = rng.choice((15, 16, 17, rng.randrange(1, 40), window + 5, 2 * window + 17, 3 * window))
+        length = min(length, size)
+        if rng.random() < 0.6:
+            edge = window * rng.randrange(1, max(2, size // window + 1))
+            start = edge - rng.randrange(0, 20)
+        else:
+            start = rng.randrange(0, size)
+        start = max(0, min(start, size - length))
+        data[start : start + length] = bytes([rng.getrandbits(8)]) * length
+    return bytes(data)
+
+
+class TestRleRuns:
+    @pytest.mark.parametrize("window", [17, 31, 64, 4096])
+    def test_equals_the_whole_buffer_regex(self, window):
+        rng = random.Random(0x16 + window)
+        for _ in range(250):
+            size = rng.randrange(0, 3 * window + 200) if window < 4096 else rng.randrange(0, 9000)
+            data = _planted(rng, size, window) if size else b""
+            assert list(formats._rle_runs(data, window=window)) == _reference_runs(data)
+
+    def test_edge_cases(self):
+        for window in (17, 31, 64):
+            for length in (15, 16, 17, window - 1, window, window + 1, 5 * window):
+                for start in range(0, 2 * window + 3):
+                    data = bytes(i % 7 + 3 for i in range(start)) + b"\x01" * length + b"\x02\x03"
+                    assert list(formats._rle_runs(data, window=window)) == _reference_runs(data)
+        assert list(formats._rle_runs(b"\x00" * 100, window=17)) == [(0, 100)]
+        assert list(formats._rle_runs(b"\x00" * 15)) == []
+        assert list(formats._rle_runs(b"")) == []
+        for window in (0, 15, 16):
+            with pytest.raises(ValueError):
+                list(formats._rle_runs(b"\x00" * 32, window=window))
+
+    @pytest.mark.parametrize("fmt", [IPS, IPS32], ids=["ips", "ips32"])
+    def test_encodings_match_the_whole_buffer_regex(self, fmt, monkeypatch):
+        rng = random.Random(0x1E5 + fmt.offset_size)
+        cases = []
+        for _ in range(120):
+            base = bytes(rng.getrandbits(8) for _ in range(3000))
+            patches = []
+            for _ in range(rng.randrange(1, 8)):
+                start = rng.randrange(0, 2900)
+                size = rng.randrange(1, min(200, 3000 - start) + 1)
+                pieces = bytearray()
+                while len(pieces) < size:
+                    if rng.random() < 0.5:
+                        pieces += bytes([rng.getrandbits(8)]) * rng.randrange(1, 40)
+                    else:
+                        pieces += bytes(rng.getrandbits(8) for _ in range(rng.randrange(1, 10)))
+                patches.append(Patch(UNMAPPED, start, base[start : start + size], bytes(pieces[:size])))
+            cases.append(patches)
+        cases.append([Patch(UNMAPPED, 0, b"", b"\x00" * 0x20005)])  # longer than one record
+        windowed = [fmt.dumps(patches) for patches in cases]
+        monkeypatch.setattr(formats, "_rle_runs", lambda data, window=None: iter(_reference_runs(data)))
+        assert [fmt.dumps(patches) for patches in cases] == windowed
+
+    @pytest.mark.skipif(os.environ.get("PATCH_LEDGER_PERF") != "1", reason="set PATCH_LEDGER_PERF=1")
+    def test_long_runs_release_the_gil(self):
+        size = 32 << 20
+        for data in (b"\x00" * size, random.Random(5).randbytes(size)):
+            gaps: list[float] = []
+            done = threading.Event()
+
+            def ticker() -> None:
+                last = time.perf_counter()
+                while not done.is_set():
+                    time.sleep(0.001)
+                    now = time.perf_counter()
+                    gaps.append(now - last)
+                    last = now
+
+            thread = threading.Thread(target=ticker)
+            thread.start()
+            try:
+                list(formats._rle_runs(data))
+            finally:
+                done.set()
+                thread.join()
+            assert max(gaps) < 0.2
+
+
+# ---------------------------------------------------------- batched text writers
+
+
+def _reference_dif(patches, *, filename="input", width=None) -> bytes:
+    """DIFFormat.dumps as it was before the output was written in batches."""
+    name = formats._plain_name(filename, "filename", default="input")
+    merged = formats._prepare(patches, space="file", need_original=True)
+    highest = max((patch.file_end - 1 for patch in merged), default=0)
+    digits = width if width is not None else (8 if highest <= 0xFFFFFFFF else 16)
+    lines = [DIF.header, "", name]
+    for patch in merged:
+        for index, (old, new) in enumerate(zip(patch.original, patch.patched)):
+            if old != new:
+                lines.append(f"{patch.file_offset + index:0{digits}X}: {old:02X} {new:02X}")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _reference_x64dbg(patches, *, module, image_base, width=16) -> bytes:
+    """X64dbgFormat.dumps as it was before the output was written in batches."""
+    merged = formats._prepare(patches, space="va", need_original=True)
+    lines = [">" + module]
+    for patch in merged:
+        for index, (old, new) in enumerate(zip(patch.original, patch.patched)):
+            if old != new:
+                lines.append(f"{patch.addr + index - image_base:0{width}X}:{old:02X}->{new:02X}")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+class TestBatchedWriters:
+    def _cases(self, seed):
+        rng = random.Random(seed)
+        base = bytes(rng.getrandbits(8) for _ in range(160_000))
+        cases = []
+        for _ in range(40):
+            cases.append(file_patches(rng, base, rng.randrange(1, 12)))
+        big = Patch(UNMAPPED, 5000, base[5000:75_000], bytes(byte ^ 0x5A for byte in base[5000:75_000]))
+        cases.append([big] + file_patches(rng, base, 5))  # more than 65,536 changed bytes
+        return cases
+
+    def test_dif_output_is_unchanged(self):
+        for patches in self._cases(0xD1FF):
+            assert DIF.dumps(patches, filename="x.bin") == _reference_dif(patches, filename="x.bin")
+        assert DIF.dumps([]) == _reference_dif([])
+
+    def test_x64dbg_output_is_unchanged(self):
+        for patches in self._cases(0x1338):
+            moved = [Patch(0x400000 + p.file_offset, UNMAPPED, p.original, p.patched) for p in patches]
+            assert X64DBG.dumps(moved, module="m.exe", image_base=0x400000) == _reference_x64dbg(
+                moved, module="m.exe", image_base=0x400000
+            )
+        assert X64DBG.dumps([], module="m", image_base=0) == _reference_x64dbg([], module="m", image_base=0)
+
+    def test_batch_boundary(self, monkeypatch):
+        monkeypatch.setattr(formats, "_WRITE_BATCH", 3)
+        patch = Patch(UNMAPPED, 0x10, bytes(10), bytes(range(1, 11)))
+        assert DIF.dumps([patch]) == _reference_dif([patch])
+        moved = Patch(0x1010, UNMAPPED, bytes(10), bytes(range(1, 11)))
+        assert X64DBG.dumps([moved], module="m", image_base=0x1000) == _reference_x64dbg(
+            [moved], module="m", image_base=0x1000
+        )
+
+
+# ------------------------------------------------------------------ JSON limits
+
+
+class TestJSONVersionsAndLimits:
+    def test_newer_versions_are_reported_as_such(self):
+        for version in (2, 99):
+            with pytest.raises(NewerVersionError, match="newer Patch Ledger"):
+                patches_from_json('{"format": "patch-ledger", "version": %d, "patches": []}' % version)
+            with pytest.raises(NewerVersionError):
+                JSON.loads(b'{"version": %d, "patches": []}' % version)
+        for version in (0, -1):
+            with pytest.raises(ParseError, match="unsupported version") as excinfo:
+                patches_from_json('{"version": %d, "patches": []}' % version)
+            assert not isinstance(excinfo.value, NewerVersionError)
+
+    def test_the_text_limit_can_be_lifted(self, monkeypatch):
+        text = '{"version": 1, "patches": []}'
+        monkeypatch.setattr(formats, "MAX_INPUT_SIZE", 8)
+        with pytest.raises(ParseError, match="larger than 8"):
+            patches_from_json(text)
+        assert patches_from_json(text, max_chars=None) == []
+        assert patches_from_json(text, max_chars=len(text)) == []
+        with pytest.raises(ParseError, match="larger than 4"):
+            patches_from_json(text, max_chars=4)
+        entry = '{"addr": 1, "file_offset": 1, "patched": "9090"}'
+        monkeypatch.setattr(formats, "MAX_PATCHES", 0)
+        with pytest.raises(ParseError, match="patches"):
+            patches_from_json('{"version": 1, "patches": [%s]}' % entry, max_chars=None)
+        monkeypatch.setattr(formats, "MAX_PATCHES", 10)
+        monkeypatch.setattr(formats, "MAX_TOTAL_BYTES", 1)
+        with pytest.raises(ParseError, match="patched bytes"):
+            patches_from_json('{"version": 1, "patches": [%s]}' % entry, max_chars=None)
+
+
+def test_x64dbg_rebase_matches_loads():
+    rvas = select_module(X64DBG.loads_modules(X64_SAMPLE), None)
+    rebased = X64DBG.rebase(rvas, 0x140000000)
+    loaded = X64DBG.loads(X64_SAMPLE, image_base=0x140000000)
+    assert [(p.addr, p.original, p.patched) for p in rebased] == [(p.addr, p.original, p.patched) for p in loaded]
+    assert [p.addr for p in rvas] == [0x1000]  # the input is not modified
+    same = X64DBG.rebase(rvas, 0)
+    assert same == rvas and same is not rvas
+    for bad in (-1, True, "0"):
+        with pytest.raises(ValueError):
+            X64DBG.rebase(rvas, bad)  # type: ignore[arg-type]
+    with pytest.raises(ParseError, match="overflows"):
+        X64DBG.rebase([Patch(0xFFFFFFFFFFFFFFF0, UNMAPPED, b"", b"\x01")], 0x100)

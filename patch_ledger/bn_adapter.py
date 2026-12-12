@@ -8,6 +8,7 @@ methods.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import os
 import threading
@@ -18,9 +19,16 @@ import binaryninja
 
 from .core.address import resolve, resolve_from_file
 from .core.differ import coalesce, diff_bytes
-from .core.errors import ParseError, PatchLedgerError
-from .core.formats import MAX_INPUT_SIZE, PatchFormat
-from .core.manager import PatchManager, ReconcileResult
+from .core.errors import LedgerError, NewerVersionError, ParseError, PatchLedgerError
+from .core.formats import (
+    MAX_INPUT_SIZE,
+    MAX_PATCHES,
+    MAX_RECORDS,
+    MAX_TOTAL_BYTES,
+    IPSFormat,
+    PatchFormat,
+)
+from .core.manager import CoverageIndex, PatchManager, ReconcileResult, layer_key
 from .core.models import UNMAPPED, Patch, Segment, WriteOp, new_patch_id
 
 __all__ = [
@@ -28,6 +36,7 @@ __all__ = [
     "LOGGER_NAME",
     "METADATA_KEY",
     "AdapterError",
+    "Cancelled",
     "ExportSummary",
     "ImportSummary",
     "ScanCancelled",
@@ -58,10 +67,13 @@ __all__ = [
 METADATA_KEY = "patch_ledger.state"
 CORRUPT_METADATA_KEY = "patch_ledger.state.corrupt"
 LOGGER_NAME = "Patch Ledger"
-SCAN_CHUNK = 4 * 1024 * 1024
+SCAN_CHUNK = 1024 * 1024
 
-_PEEK_CACHE: dict[tuple[int, str], tuple[str, tuple[Segment, ...], PatchManager]] = {}
-_PEEK_CACHE_LIMIT = 64
+_PEEK_CACHE: collections.OrderedDict[tuple[int, str], tuple[str, tuple[Segment, ...], PatchManager]] = (
+    collections.OrderedDict()
+)
+"""Least recently used ledgers parsed for ``is_valid`` callbacks (oldest first)."""
+_PEEK_CACHE_LIMIT = 8
 _PEEK_LOCK = threading.Lock()
 _SESSION_LOCKS: dict[int, threading.Lock] = {}
 _SESSION_LOCKS_GUARD = threading.Lock()
@@ -73,7 +85,11 @@ class AdapterError(PatchLedgerError):
     """The view does not allow the requested operation."""
 
 
-class ScanCancelled(PatchLedgerError):
+class Cancelled(PatchLedgerError):
+    """The user cancelled a running operation; its changes were not applied."""
+
+
+class ScanCancelled(Cancelled):
     """The user cancelled a running scan."""
 
 
@@ -272,16 +288,31 @@ def _quarantine(bv: Any, stored: Any, reason: str) -> None:
 
 
 def load_ledger(bv: Any) -> PatchManager:
-    """Load the ledger stored in ``bv``'s metadata (empty when absent or corrupt)."""
+    """Load the ledger stored in ``bv``'s metadata (empty when absent or corrupt).
+
+    A ledger written by a newer release raises :class:`LedgerError` instead, so it is
+    neither quarantined nor overwritten.
+    """
     try:
         stored = bv.query_metadata(METADATA_KEY)
     except KeyError:
+        return PatchManager()
+    except Exception as exc:  # e.g. RecursionError or TypeError from a damaged database
+        get_logger(bv).log_error(
+            f"the stored ledger could not be read ({type(exc).__name__}: {exc}); "
+            "an empty ledger is used instead"
+        )
         return PatchManager()
     if not isinstance(stored, str):
         _quarantine(bv, stored, f"unexpected {type(stored).__name__} value")
         return PatchManager()
     try:
         return PatchManager.from_json(stored)
+    except NewerVersionError:
+        raise LedgerError(
+            "the ledger in this database was written by a newer Patch Ledger; "
+            "update the plugin to use or change it"
+        ) from None
     except ParseError as exc:
         _quarantine(bv, stored, str(exc))
         return PatchManager()
@@ -292,11 +323,12 @@ def peek_ledger(bv: Any) -> PatchManager | None:
 
     Addresses are re-derived for the view's current segments (see
     :meth:`PatchManager.remap`).  The returned manager is shared: callers must not
-    modify it.
+    modify it.  The cache keeps the :data:`_PEEK_CACHE_LIMIT` most recently used
+    ledgers.
     """
     try:
         stored = bv.query_metadata(METADATA_KEY)
-    except KeyError:
+    except Exception:
         return None
     if not isinstance(stored, str):
         return None
@@ -305,6 +337,7 @@ def peek_ledger(bv: Any) -> PatchManager | None:
     with _PEEK_LOCK:
         cached = _PEEK_CACHE.get(key)
         if cached is not None and cached[0] == stored and cached[1] == segments:
+            _PEEK_CACHE.move_to_end(key)
             return cached[2]
     try:
         manager = PatchManager.from_json(stored)
@@ -313,13 +346,17 @@ def peek_ledger(bv: Any) -> PatchManager | None:
     if segments:
         manager.remap(segments)
     with _PEEK_LOCK:
-        if len(_PEEK_CACHE) >= _PEEK_CACHE_LIMIT:
-            _PEEK_CACHE.clear()
         _PEEK_CACHE[key] = (stored, segments, manager)
+        _PEEK_CACHE.move_to_end(key)
+        while len(_PEEK_CACHE) > _PEEK_CACHE_LIMIT:
+            _PEEK_CACHE.popitem(last=False)
     return manager
 
 
 def save_ledger(bv: Any, manager: PatchManager) -> None:
+    """Store the ledger; raises :class:`LedgerError` (storing nothing) when it holds
+    more than a later load would accept."""
+    manager.check_capacity()
     bv.store_metadata(METADATA_KEY, manager.to_json())
 
 
@@ -356,16 +393,29 @@ def commit(bv: Any, manager: PatchManager, ops: Iterable[WriteOp]) -> int:
 
 
 def original_file_path(bv: Any) -> str | None:
-    """Path of the unmodified input file on disk, if it can be found."""
+    """Path of the unmodified input file on disk, if it can be found.
+
+    UNC and other network paths stored in the database are ignored without touching
+    them: checking one would already open a network connection.
+    """
     file = bv.file
     for candidate in (getattr(file, "original_filename", ""), getattr(file, "filename", "")):
         if not isinstance(candidate, str) or not candidate:
+            continue
+        if candidate.startswith(("\\\\", "//")):
             continue
         if candidate.lower().endswith(".bndb"):
             continue
         if os.path.isfile(candidate):
             return candidate
     return None
+
+
+def _too_many_differences(path: str) -> str:
+    return (
+        f"more than {MAX_PATCHES} differences (or {MAX_TOTAL_BYTES} differing bytes) compared "
+        f"with {os.path.basename(path)}; is this the unmodified original?"
+    )
 
 
 def scan_view(
@@ -383,7 +433,9 @@ def scan_view(
     difference is returned as a new patch (not yet added to ``manager``) whose
     ``original`` holds the expected bytes.  The data is compared in chunks of
     ``chunk_size`` bytes (default :data:`SCAN_CHUNK`); ``is_cancelled`` is polled
-    before each chunk.
+    before each chunk.  More differences than the ledger can hold
+    (:data:`~.core.formats.MAX_PATCHES` runs or :data:`~.core.formats.MAX_TOTAL_BYTES`
+    bytes) raise :class:`AdapterError` as soon as they are seen.
     """
     view = data_view(bv)
     if view.parent_view is not None:
@@ -403,6 +455,8 @@ def scan_view(
             f"{length}; choose the unmodified original file"
         )
     found: list[Patch] = []
+    total = 0
+    chunks = 0
     with open(path, "rb") as handle:
         offset = 0
         while offset < length:
@@ -417,7 +471,22 @@ def scan_view(
                 raise AdapterError(f"could not read {count} bytes at file offset {offset:#x}")
             expected = bytearray(original)
             manager.overlay(expected, offset)
-            found.extend(diff_bytes(expected, current, UNMAPPED, base_offset=offset))
+            # A run split at each chunk boundary so far is joined again by coalesce().
+            try:
+                differences = diff_bytes(
+                    expected,
+                    current,
+                    UNMAPPED,
+                    base_offset=offset,
+                    max_patches=MAX_PATCHES + chunks - len(found),
+                )
+            except LedgerError:
+                raise AdapterError(_too_many_differences(path)) from None
+            total += sum(patch.size for patch in differences)
+            if total > MAX_TOTAL_BYTES:
+                raise AdapterError(_too_many_differences(path))
+            found.extend(differences)
+            chunks += 1
             offset += count
             if progress is not None:
                 progress(offset, length)
@@ -444,6 +513,8 @@ def import_patches(
     *,
     apply: bool = True,
     verify_original: bool = True,
+    progress: Callable[[int, int], None] | None = None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> ImportSummary:
     """Add parsed patches to the ledger and (optionally) apply them, as one undo step.
 
@@ -455,15 +526,26 @@ def import_patches(
     holds neither its patched bytes nor its original bytes; bytes already covered by
     tracked patches are left out of that comparison, because the ledger defines them.
     The ledger is saved.
+
+    An import that would let more than :data:`~.core.manager.MAX_CLUSTER_SIZE` patches
+    overlap raises :class:`LedgerError` before anything is written.  ``progress`` is
+    called with ``(done, total)`` and ``is_cancelled`` is polled before each patch;
+    cancelling raises :class:`Cancelled` and reverts every write of the import.
     """
     summary = ImportSummary()
     resolved = resolve(patches, segments_of(bv))
-    tracked = PatchManager(manager)  # the ledger before the import (read only)
+    same = {layer_key(patch) for patch in manager}  # the ledger before the import
+    candidates = [patch for patch in resolved if layer_key(patch) not in same]
+    summary.duplicates = len(resolved) - len(candidates)
+    manager.check_cluster_size(candidates)
+    covered = CoverageIndex(manager)
+    total = len(candidates)
     with undo_group(bv):
-        for patch in resolved:
-            if tracked.find_same(patch) is not None:
-                summary.duplicates += 1
-                continue
+        for done, patch in enumerate(candidates):
+            if is_cancelled is not None and is_cancelled():
+                raise Cancelled("import cancelled")
+            if progress is not None:
+                progress(done, total)
             current = read_patch(bv, patch)
             if current is None:
                 summary.unreadable.append(patch)
@@ -471,10 +553,10 @@ def import_patches(
             if not patch.original:
                 patch = patch.copy(original=current)
             elif verify_original and current != patch.patched:
-                covered = manager.coverage(patch)
+                mask = covered.mask(patch)
                 if any(
                     not known and seen != expected
-                    for known, seen, expected in zip(covered, current, patch.original)
+                    for known, seen, expected in zip(mask, current, patch.original)
                 ):
                     summary.mismatched.append(patch)
                     continue
@@ -483,11 +565,14 @@ def import_patches(
                 changes["patch_id"] = new_patch_id()
             patch = patch.copy(**changes)
             ops = manager.add(patch)
+            covered.add(patch)
             if patch.enabled and current == patch.patched:
                 summary.already_applied += 1
             else:
                 summary.written += apply_ops(bv, ops)
             summary.added.append(patch)
+        if progress is not None:
+            progress(total, total)
         save_ledger(bv, manager)
     return summary
 
@@ -506,6 +591,32 @@ class ExportSummary:
     path: str
     exported: int
     skipped: int
+    exceeds_import_limits: bool = False
+    """True when Patch Ledger's own reader would reject the file (it is still valid)."""
+
+
+def _record_count(fmt: PatchFormat, data: bytes) -> int:
+    """Records in ``data`` as ``fmt``'s reader counts them against MAX_RECORDS."""
+    if fmt.name == "dif":
+        return max(0, data.count(b"\n") - 3)  # header, blank line and file name
+    if fmt.name == "x64dbg":
+        return max(0, data.count(b"\n") - 1)  # the module line
+    if isinstance(fmt, IPSFormat):
+        size = fmt.offset_size
+        position = len(fmt.magic)
+        count = 0
+        while position + size <= len(data) and data[position : position + size] != fmt.eof:
+            length = int.from_bytes(data[position + size : position + size + 2], "big")
+            position += size + 2 + (length if length else 3)
+            count += 1
+        return count
+    return 0
+
+
+def _exceeds_import_limits(fmt: PatchFormat, data: bytes, patches: int) -> bool:
+    if len(data) > MAX_INPUT_SIZE or patches > MAX_PATCHES:
+        return True
+    return _record_count(fmt, data) > MAX_RECORDS
 
 
 def _read_data_byte(bv: Any, offset: int) -> int | None:
@@ -549,7 +660,8 @@ def export_patches(
     original bytes for DIF/x64dbg.  DIF and x64dbg get the original bytes the ledger
     would restore (those of the oldest patch covering each byte), so a patch
     recorded on top of a lower layer that is not exported still gets the file's
-    bytes as old values.
+    bytes as old values.  ``exceeds_import_limits`` in the result tells whether
+    Patch Ledger could read the file back.
     """
     if fmt.name == "json":
         selected = list(manager)
@@ -565,4 +677,9 @@ def export_patches(
     data = fmt.dumps(usable, **export_options(bv, fmt, rle=rle))
     with open(path, "wb") as handle:
         handle.write(data)
-    return ExportSummary(path=path, exported=len(usable), skipped=len(selected) - len(usable))
+    return ExportSummary(
+        path=path,
+        exported=len(usable),
+        skipped=len(selected) - len(usable),
+        exceeds_import_limits=_exceeds_import_limits(fmt, data, len(usable)),
+    )
