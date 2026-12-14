@@ -82,6 +82,22 @@ class TestPatch:
         with pytest.raises(error):
             Patch(**base)
 
+    @pytest.mark.parametrize("patch_id", ["x" * 1_000_000, "\U000f0000" * 100_000, "x" * 65])
+    def test_rejected_ids_are_echoed_only_in_part(self, patch_id):
+        """A hostile id must not make the error message (shown in the UI) unbounded."""
+        with pytest.raises(ValueError) as excinfo:
+            Patch(0, 0, b"", b"\x00", patch_id=patch_id)
+        message = str(excinfo.value)
+        assert message.startswith("invalid patch id ") and message.endswith("...")
+        assert message == f"invalid patch id {patch_id[:64]!r}..."
+        assert len(message) <= 700
+
+    def test_short_rejected_ids_are_echoed_in_full(self):
+        for patch_id in ("bad id!", "", "y" * 63 + "!"):
+            with pytest.raises(ValueError) as excinfo:
+                Patch(0, 0, b"", b"\x00", patch_id=patch_id)
+            assert str(excinfo.value) == f"invalid patch id {patch_id!r}"
+
     def test_limits_are_inclusive(self):
         Patch(0, 0, b"", b"\x00", group="g" * MAX_GROUP_LENGTH, note="n" * MAX_NOTE_LENGTH)
         Patch(0, 0, b"", b"\x00", patch_id="a" * 64)

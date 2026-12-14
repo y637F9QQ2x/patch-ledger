@@ -582,6 +582,30 @@ class TestX64dbg:
         with pytest.raises(ParseError, match="no patches"):
             select_module({"X.exe": one, "x.EXE": one}, "x.exe")
 
+    def test_select_module_messages_list_short_names_in_full(self):
+        one = [Patch(1, UNMAPPED, b"", b"\x01")]
+        modules = {"b.dll": one, "a.dll": one}
+        with pytest.raises(ParseError) as excinfo:
+            select_module(modules, None)
+        assert str(excinfo.value) == "file has patches for several modules: a.dll, b.dll"
+        with pytest.raises(ParseError) as excinfo:
+            select_module(modules, "c.dll")
+        assert str(excinfo.value) == "no patches for module 'c.dll' (file has: a.dll, b.dll)"
+        with pytest.raises(ParseError, match=r"\(file has: none\)"):
+            select_module({}, "c.dll")
+
+    def test_select_module_messages_are_bounded(self):
+        """4096 modules with 4095-character names (what loads_modules accepts) and a
+        long requested name still give an error message under 1 KiB."""
+        one = [Patch(1, UNMAPPED, b"", b"\x01")]
+        many = {f"{n:04d}" + "m" * 4091: one for n in range(4096)}
+        with pytest.raises(ParseError, match="several modules: 0000m") as excinfo:
+            select_module(many, None)
+        assert len(str(excinfo.value)) <= 1024 and str(excinfo.value).endswith("and 4086 more")
+        with pytest.raises(ParseError, match="no patches for module 'qqq") as excinfo:
+            select_module(many, "q" * 5000)
+        assert len(str(excinfo.value)) <= 1024 and "and 4086 more" in str(excinfo.value)
+
     def test_round_trip(self):
         rng = random.Random(0x1337)
         for _ in range(150):
@@ -733,6 +757,16 @@ class TestJSON:
     def test_invalid_utf8(self):
         with pytest.raises(ParseError, match="UTF-8"):
             JSON.loads(b'{"version": 1, "patches": [], "x": "\xff"}')
+
+    @pytest.mark.parametrize("patch_id", ["x" * (1 << 20), "\U000f0000" * (256 * 1024 // 4)])
+    def test_a_huge_invalid_id_gives_a_short_message(self, patch_id):
+        """The message reaches the log and a message box, so it must not repeat the id."""
+        entry = {"id": patch_id, "addr": 4096, "file_offset": 0, "patched": "90"}
+        document = {"format": "patch-ledger", "version": 1, "patches": [entry]}
+        for data in (json.dumps(document).encode("ascii"), json.dumps(document, ensure_ascii=False).encode("utf-8")):
+            with pytest.raises(ParseError, match="patch #0: invalid patch id") as excinfo:
+                JSON.loads(data)
+            assert len(str(excinfo.value)) <= 1024
 
     def test_limits(self, monkeypatch):
         entry = '{"addr": 1, "file_offset": 1, "patched": "' + "00" * 10 + '"}'

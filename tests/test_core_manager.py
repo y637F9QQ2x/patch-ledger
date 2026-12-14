@@ -701,6 +701,140 @@ def test_check_cluster_size():
         file_only.check_cluster_size([Patch(UNMAPPED, 0x20, b"", b"\x01") for _ in range(MAX_CLUSTER_SIZE)])
 
 
+# ------------------------------------------------- hostile stored ledgers
+
+
+def _stacked(count: int, addr: int = 0x401000, offset: int = 0x400) -> list[Patch]:
+    """``count`` one-byte patches on the same byte (what no command lets a ledger hold)."""
+    return [Patch(addr, offset, b"", bytes([n % 256])) for n in range(count)]
+
+
+def test_from_json_rejects_an_oversized_overlap_cluster(monkeypatch):
+    with pytest.raises(ParseError, match=f"more than {MAX_CLUSTER_SIZE} patches overlap at 0x401000"):
+        PatchManager.from_json(formats.patches_to_json(_stacked(MAX_CLUSTER_SIZE + 1)))
+    chain = [Patch(0x401000 + 2 * n, 0x400 + 2 * n, b"", b"\x00" * 3) for n in range(MAX_CLUSTER_SIZE + 1)]
+    with pytest.raises(ParseError, match=f"more than {MAX_CLUSTER_SIZE} patches overlap at 0x401000"):
+        PatchManager.from_json(formats.patches_to_json(chain))
+    file_only = [Patch(UNMAPPED, 0x20, b"", bytes([n])) for n in range(MAX_CLUSTER_SIZE + 1)]
+    with pytest.raises(ParseError, match="overlap at file offset 0x20"):
+        PatchManager.from_json(formats.patches_to_json(file_only))
+    at_the_limit = (
+        _stacked(MAX_CLUSTER_SIZE)
+        + _stacked(MAX_CLUSTER_SIZE, addr=0x402000, offset=0x800)
+        + [Patch(0x401000, UNMAPPED, b"", bytes([n])) for n in range(MAX_CLUSTER_SIZE)]  # another space
+        + [Patch(0x403000 + 2 * n, 0xC00 + 2 * n, b"", b"\x00" * 3) for n in range(MAX_CLUSTER_SIZE)]
+    )
+    loaded = PatchManager.from_json(formats.patches_to_json(at_the_limit))
+    assert len(loaded) == 4 * MAX_CLUSTER_SIZE and loaded.largest_cluster() == MAX_CLUSTER_SIZE
+    # A 4,000-patch stack (26 s of reconcile before the limit existed) is turned away
+    # while loading, before any layer of it is ever evaluated.
+    evaluated = []
+    monkeypatch.setattr(PatchManager, "_effective", lambda *args: evaluated.append(args))
+    with pytest.raises(ParseError, match=f"more than {MAX_CLUSTER_SIZE} patches overlap"):
+        PatchManager.from_json(formats.patches_to_json(_stacked(4000)))
+    assert evaluated == []
+
+
+def test_check_capacity_refuses_what_from_json_would_reject():
+    """Every ledger that can be saved can be loaded again, also for the cluster limit."""
+    full = PatchManager(_stacked(MAX_CLUSTER_SIZE))
+    full.check_capacity()
+    assert len(PatchManager.from_json(full.to_json())) == MAX_CLUSTER_SIZE
+    over = PatchManager(_stacked(MAX_CLUSTER_SIZE + 1))  # the constructor applies no limit
+    with pytest.raises(LedgerError, match=f"more than {MAX_CLUSTER_SIZE} patches would overlap at 0x401000"):
+        over.check_capacity()
+    with pytest.raises(ParseError):
+        PatchManager.from_json(over.to_json())
+
+
+def _unexplained_stacks(clusters: int, depth: int) -> PatchManager:
+    """``clusters`` separate stacks of ``depth`` one-byte patches; reading 0xFF matches
+    no flag assignment, so reconcile searches every stack in vain."""
+    return PatchManager(
+        Patch(2 * k, 2 * k, b"\x00", bytes([v + 1])) for k in range(clusters) for v in range(depth)
+    )
+
+
+def test_reconcile_search_budget_spans_clusters(monkeypatch):
+    """2,000 unexplained 10-patch stacks used to cost 2,000 full 1,024-candidate
+    searches; one budget now bounds the search work of the whole reconcile."""
+    manager = _unexplained_stacks(2000, 10)
+    patches = list(manager)
+    charged: list[int] = []
+    real = PatchManager._explains
+
+    def counting(self, members, readable, observed, flags):
+        charged.append(len(readable) * len(members))
+        return real(self, members, readable, observed, flags)
+
+    monkeypatch.setattr(PatchManager, "_explains", counting)
+    result = manager.reconcile(lambda patch: b"\xff")
+    budget = manager_module._SEARCH_BUDGET
+    first_checks = 2000 * 10 * 10  # whether each cluster is explained already: once per cluster
+    assert sum(charged) <= first_checks + budget  # unbounded, it would be 2,000 x 1,024 x 100 more
+    assert sum(charged) > first_checks + budget - 10 * 10  # the budget, not the input, ended the search
+    assert not result.changed and result.drifted == [patch.patch_id for patch in patches]
+    assert all(patch.enabled for patch in patches)
+
+
+def _undone_enable_all(clusters: int) -> tuple[PatchManager, list[list[Patch]]]:
+    """Stacked pairs whose bytes show the state before an undone 'Enable All': only
+    flipping both flags of a pair together (the fourth candidate) explains them."""
+    pairs = [
+        [Patch(2 * k, 2 * k, b"\x00", b"\x90"), Patch(2 * k, 2 * k, b"\x00", b"\x6f")] for k in range(clusters)
+    ]
+    return PatchManager(patch for pair in pairs for patch in pair), pairs
+
+
+def test_reconcile_keeps_fallback_flags_once_the_budget_is_spent(monkeypatch):
+    manager, pairs = _undone_enable_all(5)
+    result = manager.reconcile(lambda patch: b"\x00")
+    assert not result.drifted and not any(patch.enabled for patch in manager)  # the full budget suffices
+    manager, pairs = _undone_enable_all(5)
+    cost = 2 * 2  # readable members x cluster members, per candidate
+    monkeypatch.setattr(manager_module, "_SEARCH_BUDGET", 3 * 4 * cost + 2 * cost)
+    result = manager.reconcile(lambda patch: b"\x00")
+    solved = [patch.patch_id for pair in pairs[:3] for patch in pair]
+    assert result.disabled == solved and not result.enabled
+    # The fourth pair ran out of budget after two candidates and the fifth was not
+    # searched: both keep the flags they had (no partial assignment) and are drifted.
+    assert all(patch.enabled for pair in pairs[3:] for patch in pair)
+    assert result.drifted == [patch.patch_id for pair in pairs[3:] for patch in pair]
+
+
+class _Abort(Exception):
+    pass
+
+
+def test_reconcile_checkpoint_aborts_without_changes():
+    memory = Memory(bytes(4000))
+    singles = PatchManager([Patch(n, n, b"\x00", b"\x01") for n in range(0, 3000)])
+    stacked, _ = _undone_enable_all(5)
+    template = PatchManager([patch.copy(addr=patch.addr + 3500, file_offset=patch.file_offset + 3500) for patch in stacked])
+    template.add_many(patch.copy() for patch in singles)  # 3,010 patches; every flag would flip
+    polls: list[int] = []
+    expected = template.copy().reconcile(memory.read)
+    counted = template.copy()
+    assert counted.reconcile(memory.read, checkpoint=lambda: polls.append(1)) == expected
+    assert len(expected.disabled) == 3010 and not expected.drifted
+    # 3 polls (3,010 patches, one per 1,024) per pass: read, two flip passes, result;
+    # plus one per searched cluster.
+    assert len(polls) == 4 * 3 + 5
+    for stop in range(len(polls)):
+        copy = template.copy()
+        before = snapshot(copy)
+        calls: list[int] = []
+
+        def checkpoint() -> None:
+            calls.append(1)
+            if len(calls) > stop:
+                raise _Abort()
+
+        with pytest.raises(_Abort):
+            copy.reconcile(memory.read, checkpoint=checkpoint)
+        assert snapshot(copy) == before and all(patch.enabled for patch in copy)
+
+
 # ------------------------------------------------- reference implementations
 
 _ONES = re.compile(rb"\x01+")

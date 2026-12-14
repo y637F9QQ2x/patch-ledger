@@ -93,6 +93,9 @@ _FILTERS = {
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
+_MAX_MESSAGE = 2000
+"""Most characters of a message that is logged or shown in a message box."""
+
 _REGISTERED = False
 
 
@@ -114,8 +117,17 @@ def _ui_enabled() -> bool:
         return False
 
 
+def _bounded(text: str) -> str:
+    """``text`` cut to :data:`_MAX_MESSAGE` characters (with a note saying how many
+    were left out), so no message can flood the log or a message box."""
+    if len(text) <= _MAX_MESSAGE:
+        return text
+    return text[:_MAX_MESSAGE] + f"... ({len(text) - _MAX_MESSAGE} more characters)"
+
+
 def _message(bv: Any, title: str, text: str, *, error: bool = False) -> None:
-    """Log ``text`` and, in the UI, also show it in a message box."""
+    """Log ``text`` and, in the UI, also show it in a message box (both bounded)."""
+    text = _bounded(text)
     logger = adapter.get_logger(bv)
     if error:
         logger.log_error(text)
@@ -276,9 +288,14 @@ def _guard(predicate: Callable[..., bool]) -> Callable[..., bool]:
     return wrapper
 
 
-def _synced(bv: Any) -> tuple[PatchManager, ReconcileResult]:
-    """Load the ledger and bring it in line with the view (e.g. after an undo)."""
-    return adapter.load_synced(bv)
+def _synced(
+    bv: Any, checkpoint: Callable[[], None] | None = None
+) -> tuple[PatchManager, ReconcileResult]:
+    """Load the ledger and bring it in line with the view (e.g. after an undo).
+
+    Background tasks pass their cancellation check as ``checkpoint``.
+    """
+    return adapter.load_synced(bv, checkpoint=checkpoint)
 
 
 def _where(patch: Patch) -> str:
@@ -404,7 +421,7 @@ def _in_background(bv: Any, title: str, work: Callable[[_LedgerTask], None]) -> 
 @_command("Show Ledger")
 def show_ledger(bv: Any) -> None:
     def work(task: _LedgerTask) -> None:
-        manager, sync = _synced(bv)
+        manager, sync = _synced(bv, task.check_cancelled)
         task.check_cancelled()
         patches = list(manager)
         title = f"{TITLE}: {adapter.default_module_name(bv)}"
@@ -458,8 +475,13 @@ class _ScanTask(bn.BackgroundTaskThread):
         finally:
             self._release_lock()
 
+    def _check_cancelled(self) -> None:
+        """Raise :class:`adapter.ScanCancelled` when the user cancelled the scan."""
+        if self.cancelled:
+            raise adapter.ScanCancelled("scan cancelled")
+
     def _scan(self) -> None:
-        manager, _ = _synced(self.bv)
+        manager, _ = _synced(self.bv, self._check_cancelled)
         found = adapter.scan_view(
             self.bv,
             manager,
@@ -586,7 +608,7 @@ def set_note_here(bv: Any, addr: int) -> None:
 @_command("Toggle Group")
 def toggle_group(bv: Any) -> None:
     def work(task: _LedgerTask) -> None:
-        manager, _ = _synced(bv)
+        manager, _ = _synced(bv, task.check_cancelled)
         groups = manager.groups
         if not groups:
             raise LedgerError("no patch has a group yet (use 'Set Group for Patch Here...')")
@@ -610,7 +632,7 @@ def toggle_group(bv: Any) -> None:
 
 def _set_all(bv: Any, enabled: bool) -> None:
     def work(task: _LedgerTask) -> None:
-        manager, _ = _synced(bv)
+        manager, _ = _synced(bv, task.check_cancelled)
         _require_patches(manager)
         task.check_cancelled()
         adapter.commit(bv, manager, manager.set_all(enabled))
@@ -632,7 +654,7 @@ def disable_all(bv: Any) -> None:
 @_command("Revert All Patches")
 def revert_all(bv: Any) -> None:
     def work(task: _LedgerTask) -> None:
-        manager, _ = _synced(bv)
+        manager, _ = _synced(bv, task.check_cancelled)
         _require_patches(manager)
         question = (
             f"Restore the original bytes of all {_plural(len(manager), 'patch', 'es')} "
@@ -659,7 +681,7 @@ def _export_command(fmt: PatchFormat) -> Callable[[Any], None]:
         rle = _setting(SETTING_IPS_RLE, True)
 
         def work(task: _LedgerTask) -> None:
-            manager, _ = _synced(bv)
+            manager, _ = _synced(bv, task.check_cancelled)
             _require_patches(manager)
             task.check_cancelled()
             summary = adapter.export_patches(bv, manager, fmt, path, enabled_only=enabled_only, rle=rle)
@@ -722,7 +744,7 @@ def _import_command(fmt: PatchFormat) -> Callable[[Any], None]:
             if not patches:
                 raise LedgerError(f"{os.path.basename(path)} contains no patches")
             task.check_cancelled()
-            manager, _ = _synced(bv)
+            manager, _ = _synced(bv, task.check_cancelled)
             summary = adapter.import_patches(
                 bv,
                 manager,

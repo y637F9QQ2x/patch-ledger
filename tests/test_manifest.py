@@ -62,7 +62,7 @@ def test_version(manifest):
     assert VERSION_RE.fullmatch(version)
     assert SERVER_VERSION_RE.fullmatch(version)
     assert len(version) <= 16 and not version.startswith("v")
-    assert version == "1.0.1" == __version__
+    assert version == "1.0.2" == __version__
 
 
 def test_types(manifest):

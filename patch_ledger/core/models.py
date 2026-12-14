@@ -31,6 +31,8 @@ MAX_GROUP_LENGTH = 256
 MAX_NOTE_LENGTH = 4096
 
 _ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+_MAX_SHOWN_ID = 64
+"""Most characters of a rejected patch id that an error message repeats."""
 
 
 def new_patch_id() -> str:
@@ -111,7 +113,10 @@ class Patch:
         if not isinstance(self.patch_id, str):
             raise TypeError(f"patch_id must be a str, not {type(self.patch_id).__name__}")
         if not _ID_RE.fullmatch(self.patch_id):
-            raise ValueError(f"invalid patch id {self.patch_id!r}")
+            # The id may come from a hostile file: echo only a bounded prefix of it.
+            shown = self.patch_id[:_MAX_SHOWN_ID]
+            more = "..." if len(self.patch_id) > _MAX_SHOWN_ID else ""
+            raise ValueError(f"invalid patch id {shown!r}{more}")
 
     # -- geometry -------------------------------------------------------------
 

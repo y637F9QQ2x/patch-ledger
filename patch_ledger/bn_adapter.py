@@ -68,11 +68,14 @@ METADATA_KEY = "patch_ledger.state"
 CORRUPT_METADATA_KEY = "patch_ledger.state.corrupt"
 LOGGER_NAME = "Patch Ledger"
 SCAN_CHUNK = 1024 * 1024
+_MAX_REASON = 1000
+"""Most characters of an error text that a stored-ledger log line repeats."""
 
-_PEEK_CACHE: collections.OrderedDict[tuple[int, str], tuple[str, tuple[Segment, ...], PatchManager]] = (
-    collections.OrderedDict()
-)
-"""Least recently used ledgers parsed for ``is_valid`` callbacks (oldest first)."""
+_PEEK_CACHE: collections.OrderedDict[
+    tuple[int, str], tuple[str, tuple[Segment, ...], PatchManager | None]
+] = collections.OrderedDict()
+"""Least recently used ledgers parsed for ``is_valid`` callbacks (oldest first);
+None marks a stored ledger that could not be parsed."""
 _PEEK_CACHE_LIMIT = 8
 _PEEK_LOCK = threading.Lock()
 _SESSION_LOCKS: dict[int, threading.Lock] = {}
@@ -275,6 +278,11 @@ def undo_group(bv: Any) -> Iterator[None]:
 # --------------------------------------------------------------- persistence
 
 
+def _clip(text: str) -> str:
+    """``text`` cut to :data:`_MAX_REASON` characters for a log line."""
+    return text if len(text) <= _MAX_REASON else text[:_MAX_REASON] + "..."
+
+
 def _quarantine(bv: Any, stored: Any, reason: str) -> None:
     try:
         copy = stored if isinstance(stored, str) else repr(stored)[: 1 << 20]
@@ -283,7 +291,7 @@ def _quarantine(bv: Any, stored: Any, reason: str) -> None:
     except Exception:
         kept = "a copy could not be kept"
     get_logger(bv).log_error(
-        f"the stored ledger could not be read ({reason}); {kept} and an empty ledger is used instead"
+        f"the stored ledger could not be read ({_clip(reason)}); {kept} and an empty ledger is used instead"
     )
 
 
@@ -298,9 +306,9 @@ def load_ledger(bv: Any) -> PatchManager:
     except KeyError:
         return PatchManager()
     except Exception as exc:  # e.g. RecursionError or TypeError from a damaged database
+        reason = _clip(f"{type(exc).__name__}: {exc}")
         get_logger(bv).log_error(
-            f"the stored ledger could not be read ({type(exc).__name__}: {exc}); "
-            "an empty ledger is used instead"
+            f"the stored ledger could not be read ({reason}); an empty ledger is used instead"
         )
         return PatchManager()
     if not isinstance(stored, str):
@@ -324,7 +332,8 @@ def peek_ledger(bv: Any) -> PatchManager | None:
     Addresses are re-derived for the view's current segments (see
     :meth:`PatchManager.remap`).  The returned manager is shared: callers must not
     modify it.  The cache keeps the :data:`_PEEK_CACHE_LIMIT` most recently used
-    ledgers.
+    ledgers; a stored ledger that cannot be parsed is remembered as well (as None),
+    so it is not parsed again for every check until the stored text changes.
     """
     try:
         stored = bv.query_metadata(METADATA_KEY)
@@ -339,11 +348,12 @@ def peek_ledger(bv: Any) -> PatchManager | None:
         if cached is not None and cached[0] == stored and cached[1] == segments:
             _PEEK_CACHE.move_to_end(key)
             return cached[2]
+    manager: PatchManager | None
     try:
         manager = PatchManager.from_json(stored)
     except ParseError:
-        return None
-    if segments:
+        manager = None
+    if manager is not None and segments:
         manager.remap(segments)
     with _PEEK_LOCK:
         _PEEK_CACHE[key] = (stored, segments, manager)
@@ -360,18 +370,30 @@ def save_ledger(bv: Any, manager: PatchManager) -> None:
     bv.store_metadata(METADATA_KEY, manager.to_json())
 
 
-def reconcile(bv: Any, manager: PatchManager) -> ReconcileResult:
-    """Sync enabled flags with the bytes in ``bv`` (e.g. after an undo)."""
-    return manager.reconcile(lambda patch: read_patch(bv, patch))
+def reconcile(
+    bv: Any, manager: PatchManager, *, checkpoint: Callable[[], None] | None = None
+) -> ReconcileResult:
+    """Sync enabled flags with the bytes in ``bv`` (e.g. after an undo).
+
+    ``checkpoint`` is called regularly (see :meth:`PatchManager.reconcile`); an
+    exception it raises, such as :class:`Cancelled`, propagates and leaves
+    ``manager`` unchanged.
+    """
+    return manager.reconcile(lambda patch: read_patch(bv, patch), checkpoint=checkpoint)
 
 
-def load_synced(bv: Any) -> tuple[PatchManager, ReconcileResult]:
+def load_synced(
+    bv: Any, *, checkpoint: Callable[[], None] | None = None
+) -> tuple[PatchManager, ReconcileResult]:
     """Load the ledger, re-derive stale addresses from the current segments and
-    update enabled flags from the bytes in the view; saves when anything changed."""
+    update enabled flags from the bytes in the view; saves when anything changed.
+
+    ``checkpoint`` is passed on to :func:`reconcile`; when it raises, nothing is saved.
+    """
     manager = load_ledger(bv)
     segments = segments_of(bv)
     moved = manager.remap(segments) if segments else []
-    result = reconcile(bv, manager)
+    result = reconcile(bv, manager, checkpoint=checkpoint)
     if moved or result.changed:
         save_ledger(bv, manager)
     return manager, result

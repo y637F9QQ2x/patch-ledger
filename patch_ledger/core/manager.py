@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterable, Iterator
 
 from .address import split_file_range, split_va_range
-from .errors import LedgerError, UnknownPatchError
+from .errors import LedgerError, ParseError, UnknownPatchError
 from .formats import MAX_PATCHES, MAX_TOTAL_BYTES, patches_from_json, patches_to_json
 from .models import UNMAPPED, Patch, Segment, WriteOp, new_patch_id
 
@@ -38,6 +38,13 @@ MAX_CLUSTER_SIZE = 64
 
 _SEARCH_LIMIT = 10
 """Most readable patches of one overlap cluster whose flags reconcile searches exhaustively."""
+
+_SEARCH_BUDGET = 1 << 20
+"""Most member evaluations one reconcile spends searching flag assignments for overlap
+clusters (each candidate assignment costs readable members x cluster members)."""
+
+_CHECKPOINT_INTERVAL = 1024
+"""Patches handled between two calls of reconcile's ``checkpoint``."""
 
 
 def _canon(patch: Patch) -> tuple[str, int]:
@@ -268,8 +275,9 @@ class PatchManager:
 
     def check_capacity(self) -> None:
         """Raise :class:`LedgerError` when the ledger exceeds the limits applied when it
-        is loaded again (:data:`~.formats.MAX_PATCHES` patches and
-        :data:`~.formats.MAX_TOTAL_BYTES` patched bytes)."""
+        is loaded again (:data:`~.formats.MAX_PATCHES` patches,
+        :data:`~.formats.MAX_TOTAL_BYTES` patched bytes and :data:`MAX_CLUSTER_SIZE`
+        overlapping patches)."""
         if len(self._patches) > MAX_PATCHES:
             raise LedgerError(
                 f"the ledger can hold at most {MAX_PATCHES} patches; this change was not applied"
@@ -279,6 +287,7 @@ class PatchManager:
                 f"the ledger can hold at most {MAX_TOTAL_BYTES} patched bytes; "
                 "this change was not applied"
             )
+        self.check_cluster_size()
 
     def coverage(self, patch: Patch) -> bytearray:
         """0/1 mask over ``patch``'s range: 1 where another tracked patch covers the
@@ -467,7 +476,12 @@ class PatchManager:
                 changed.append(patch.patch_id)
         return changed
 
-    def reconcile(self, read: Callable[[Patch], bytes | None]) -> ReconcileResult:
+    def reconcile(
+        self,
+        read: Callable[[Patch], bytes | None],
+        *,
+        checkpoint: Callable[[], None] | None = None,
+    ) -> ReconcileResult:
         """Update enabled flags from the bytes actually present.
 
         ``read(patch)`` returns the bytes currently stored in the patch's range, or
@@ -475,12 +489,19 @@ class PatchManager:
         bytes keeps it; otherwise flipping the flag is tried.  When overlapping
         patches can only be explained by flipping several flags together (as after
         undoing "Enable All" or a group toggle), the explaining assignment with the
-        fewest changes is searched for.  Patches that match neither state are
-        reported as drifted and keep their flag.  This keeps the ledger consistent
-        after an external undo/redo.
+        fewest changes is searched for, within :data:`_SEARCH_BUDGET` for the whole
+        call.  Patches that match neither state are reported as drifted and keep their
+        flag.  This keeps the ledger consistent after an external undo/redo.
+
+        ``checkpoint`` is called every :data:`_CHECKPOINT_INTERVAL` patches of each
+        pass and once per searched cluster.  An exception it raises (such as a
+        cancellation) propagates; flags are only updated at the very end, so the
+        ledger is then left unchanged.
         """
         observed: dict[str, bytes | None] = {}
-        for patch_id, patch in self._patches.items():
+        for index, (patch_id, patch) in enumerate(self._patches.items()):
+            if checkpoint is not None and not index % _CHECKPOINT_INTERVAL:
+                checkpoint()
             data = read(patch)
             if data is not None:
                 if not isinstance(data, (bytes, bytearray, memoryview)):
@@ -495,7 +516,9 @@ class PatchManager:
         order = list(self._patches)
         for _ in range(2):
             flipped = False
-            for patch_id in reversed(order):
+            for index, patch_id in enumerate(reversed(order)):
+                if checkpoint is not None and not index % _CHECKPOINT_INTERVAL:
+                    checkpoint()
                 seen = observed[patch_id]
                 if seen is None:
                     continue
@@ -510,9 +533,11 @@ class PatchManager:
                 flags[patch_id] = not flags[patch_id]
             if not flipped:
                 break
-        self._search_clusters(clusters, observed, flags, initial)
+        self._search_clusters(clusters, observed, flags, initial, checkpoint)
         result = ReconcileResult()
-        for patch_id in order:
+        for index, patch_id in enumerate(order):
+            if checkpoint is not None and not index % _CHECKPOINT_INTERVAL:
+                checkpoint()
             patch = self._patches[patch_id]
             seen = observed[patch_id]
             if seen is None:
@@ -536,11 +561,17 @@ class PatchManager:
     def from_json(cls, text: str) -> PatchManager:
         """Inverse of :meth:`to_json`; raises :class:`~.errors.ParseError` when invalid.
 
-        The text is already in memory, so only the patch count and patched-byte limits
-        are applied, not the input size limit for files: every ledger that passes
-        :meth:`check_capacity` can be loaded again.
+        The text is already in memory, so the patch count and patched-byte limits are
+        applied, not the input size limit for files.  A ledger in which more than
+        :data:`MAX_CLUSTER_SIZE` patches overlap is rejected too: no command creates
+        one, and reconciling it would take time quadratic in the cluster size.  Every
+        ledger that passes :meth:`check_capacity` can be loaded again.
         """
-        return cls(patches_from_json(text, max_chars=None))
+        manager = cls(patches_from_json(text, max_chars=None))
+        size, first = manager._largest_cluster(())
+        if size > MAX_CLUSTER_SIZE and first is not None:
+            raise ParseError(f"more than {MAX_CLUSTER_SIZE} patches overlap at {_describe(first)}")
+        return manager
 
     def copy(self) -> PatchManager:
         """Deep copy (patch objects are copied, ids are kept)."""
@@ -717,25 +748,32 @@ class PatchManager:
         observed: dict[str, bytes | None],
         flags: dict[str, bool],
         initial: dict[str, bool],
+        checkpoint: Callable[[], None] | None = None,
     ) -> None:
         """Re-solve overlap clusters that single flag flips left unexplained.
 
         For each such cluster with at most ``_SEARCH_LIMIT`` readable members, the
         readable members' flags become the assignment that explains them all with
-        the fewest differences from ``initial``.  When no assignment does, ``flags``
-        is left unchanged.  Unreadable members keep their flags.
+        the fewest differences from ``initial``.  When no assignment does, or the
+        candidates tried for all clusters together would exceed
+        :data:`_SEARCH_BUDGET`, ``flags`` is left unchanged for that cluster.
+        Unreadable members keep their flags.  ``checkpoint`` is called once per
+        cluster.
         """
         searched: set[int] = set()
+        budget = [_SEARCH_BUDGET]
         for members in clusters.values():
             if id(members) in searched:
                 continue
             searched.add(id(members))
+            if checkpoint is not None:
+                checkpoint()
             readable = [member for member in members if observed[member.patch_id] is not None]
             if len(readable) > _SEARCH_LIMIT or self._explains(members, readable, observed, flags):
                 continue
             ids = [member.patch_id for member in readable]
             fallback = {patch_id: flags[patch_id] for patch_id in ids}
-            if not self._closest_explanation(members, readable, observed, flags, initial):
+            if not self._closest_explanation(members, readable, observed, flags, initial, budget):
                 flags.update(fallback)
 
     def _closest_explanation(
@@ -745,13 +783,23 @@ class PatchManager:
         observed: dict[str, bytes | None],
         flags: dict[str, bool],
         initial: dict[str, bool],
+        budget: list[int],
     ) -> bool:
         """Set the readable members' flags to the explaining assignment closest to
         ``initial`` (fewest flips first); False when there is none (flags then hold
-        the last candidate tried)."""
+        the last candidate tried).
+
+        ``budget[0]`` holds the member evaluations still allowed.  Each candidate
+        costs ``len(readable) * len(members)``; the search gives up (returning False)
+        as soon as the next candidate would cost more than what is left.
+        """
         ids = [member.patch_id for member in readable]
+        cost = len(readable) * len(members)
         for count in range(len(ids) + 1):
             for chosen in itertools.combinations(ids, count):
+                if budget[0] < cost:
+                    return False
+                budget[0] -= cost
                 for patch_id in ids:
                     flags[patch_id] = initial[patch_id] != (patch_id in chosen)
                 if self._explains(members, readable, observed, flags):

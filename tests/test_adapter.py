@@ -18,7 +18,9 @@ from patch_ledger.core.models import UNMAPPED, Patch, Segment, WriteOp
 
 RAW_SIZE = 0x1800
 REGRESSION_BOUND = 30.0
-"""Seconds; only catches algorithmic regressions (the imports take a few seconds)."""
+"""CPU seconds (``time.process_time``, so a loaded machine running tests in parallel
+cannot make it flake); only catches algorithmic regressions (the imports take a few
+seconds)."""
 
 
 @pytest.fixture
@@ -340,6 +342,85 @@ def test_peek_cache_keeps_the_most_recently_used_ledgers(monkeypatch):
     assert {(view.file.session_id, "Raw") for view in views if view is not views[1]} == keys
     assert adapter.peek_ledger(views[2]) is first[2]  # unchanged text: the same cached object
     assert adapter.peek_ledger(views[1]) is not first[1]  # evicted, so parsed again
+
+
+# ------------------------------------------------------- hostile stored ledgers
+
+
+def _stack_text(count: int) -> str:
+    """A stored ledger with ``count`` patches on the byte at 0x401010 (no command
+    makes more than MAX_CLUSTER_SIZE of them; a crafted database can)."""
+    return formats.patches_to_json([Patch(0x401010, 0x410, b"\x00", bytes([n % 255 + 1])) for n in range(count)])
+
+
+def _read_errors(contains: str) -> list[str]:
+    return bn.log.find("error", contains)
+
+
+def test_a_stored_ledger_with_too_many_overlapping_patches_is_quarantined(sample, monkeypatch):
+    monkeypatch.setattr(adapter, "_PEEK_CACHE", collections.OrderedDict())
+    stored = _stack_text(MAX_CLUSTER_SIZE + 1)
+    sample.view.store_metadata(adapter.METADATA_KEY, stored)
+    assert len(adapter.load_ledger(sample.view)) == 0
+    assert sample.view.metadata_store[adapter.CORRUPT_METADATA_KEY] == stored
+    (line,) = _read_errors("could not be read")
+    assert f"more than {MAX_CLUSTER_SIZE} patches overlap at 0x401010" in line
+    reconciled = []
+    real_reconcile = PatchManager.reconcile
+
+    def spy(self, read, **kwargs):
+        reconciled.append(len(self))
+        return real_reconcile(self, read, **kwargs)
+
+    monkeypatch.setattr(PatchManager, "reconcile", spy)
+    manager, result = adapter.load_synced(sample.view)
+    assert len(manager) == 0 and reconciled == [0] and not result.changed  # nothing to reconcile
+    assert sample.view.metadata_store[adapter.METADATA_KEY] == stored  # replaced only by the next save
+    parses = []
+    real_from_json = PatchManager.from_json.__func__
+
+    def counting(cls, text):
+        parses.append(len(text))
+        return real_from_json(cls, text)
+
+    monkeypatch.setattr(PatchManager, "from_json", classmethod(counting))
+    assert adapter.peek_ledger(sample.view) is None
+    assert adapter.peek_ledger(sample.view) is None  # the rejection is cached as well
+    assert len(parses) == 1
+    sample.view.store_metadata(adapter.METADATA_KEY, _stack_text(MAX_CLUSTER_SIZE))
+    assert len(adapter.peek_ledger(sample.view)) == MAX_CLUSTER_SIZE and len(parses) == 2
+
+
+def test_a_huge_invalid_id_in_the_stored_ledger_is_logged_briefly(sample):
+    stored = (
+        '{"format":"patch-ledger","version":1,"patches":[{"id":"%s","addr":1,"file_offset":1,"patched":"90"}]}'
+        % ("x" * (1 << 20))
+    )
+    sample.view.store_metadata(adapter.METADATA_KEY, stored)
+    assert len(adapter.load_ledger(sample.view)) == 0
+    assert sample.view.metadata_store[adapter.CORRUPT_METADATA_KEY] == stored  # the copy is complete
+    (line,) = _read_errors("could not be read")
+    assert "patch #0: invalid patch id 'xxx" in line and len(line) <= 1200
+
+
+def test_quarantine_logs_bound_any_reason(sample, monkeypatch):
+    """Defense in depth: whatever text an error carries, the log line stays short."""
+    def reject(text):
+        raise ParseError("y" * 1_000_000)
+
+    monkeypatch.setattr(PatchManager, "from_json", staticmethod(reject))
+    sample.view.store_metadata(adapter.METADATA_KEY, "{}")
+    assert len(adapter.load_ledger(sample.view)) == 0
+    (line,) = _read_errors("could not be read (yyy")
+    assert len(line) <= 1200 and "y" * adapter._MAX_REASON + "...)" in line
+
+    def broken(key):
+        raise TypeError("z" * 1_000_000)
+
+    monkeypatch.setattr(sample.view, "query_metadata", broken)
+    assert len(adapter.load_ledger(sample.view)) == 0
+    (line,) = _read_errors("could not be read (TypeError: zzz")
+    assert len(line) <= 1200
 
 
 def test_commit_applies_and_saves_in_one_step(sample):
@@ -683,9 +764,9 @@ def test_importing_many_ips_patches_is_fast():
     raw = bn.FakeBinaryView(bytes(200_000))
     parsed = IPS.loads(IPS.dumps([Patch(UNMAPPED, 2 * n, b"", b"\x01") for n in range(100_000)]))
     assert len(parsed) == 100_000
-    began = time.perf_counter()
+    began = time.process_time()
     summary = adapter.import_patches(raw, PatchManager(), parsed)
-    assert time.perf_counter() - began < REGRESSION_BOUND
+    assert time.process_time() - began < REGRESSION_BOUND
     assert len(summary.added) == summary.written == 100_000
     assert raw.read(0, 4) == b"\x01\x00\x01\x00"
 
@@ -696,9 +777,9 @@ def test_importing_many_dif_records_with_originals_is_fast():
     records = [Patch(UNMAPPED, 2 * n, data[2 * n : 2 * n + 1], bytes([data[2 * n] ^ 0xFF])) for n in range(50_000)]
     parsed = DIF.loads(DIF.dumps(records))
     assert len(parsed) == 50_000 and all(patch.original for patch in parsed)
-    began = time.perf_counter()
+    began = time.process_time()
     summary = adapter.import_patches(raw, PatchManager(), parsed)
-    assert time.perf_counter() - began < REGRESSION_BOUND
+    assert time.process_time() - began < REGRESSION_BOUND
     assert len(summary.added) == 50_000 and not summary.mismatched
 
 

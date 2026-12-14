@@ -899,6 +899,100 @@ def test_show_ledger_survives_unreadable_metadata(sample, monkeypatch):
     assert plugin._has_patches(sample.view) is False
 
 
+def _stacked_text(count: int) -> str:
+    """A stored ledger with ``count`` patches on the byte at 0x401010."""
+    return formats.patches_to_json([Patch(0x401010, 0x410, b"\x00", bytes([n % 255 + 1])) for n in range(count)])
+
+
+def test_show_ledger_quarantines_a_ledger_with_too_many_overlapping_patches(sample):
+    """A crafted database whose ledger stacks more patches than any command allows is
+    not reconciled (quadratic in the stack); it is set aside like a corrupt ledger."""
+    stored = _stacked_text(MAX_CLUSTER_SIZE + 1)
+    sample.view.store_metadata(adapter.METADATA_KEY, stored)
+    assert plugin._has_patches(sample.view) is False
+    plugin.show_ledger(sample.view)
+    (report,) = bn.reports
+    assert "0 patches" in report["contents"] and not error_texts()
+    assert bn.log.find("error", f"more than {MAX_CLUSTER_SIZE} patches overlap at 0x401010")
+    assert sample.view.metadata_store[adapter.CORRUPT_METADATA_KEY] == stored
+    (task,) = bn.BackgroundTaskThread.started
+    assert task.error is None and not task.cancelled
+
+
+def _cancel_while_reading(sample, monkeypatch) -> None:
+    """Cancel the running background task from inside the view's read (during reconcile)."""
+    real_read = sample.view.read
+
+    def read(addr, length):
+        bn.BackgroundTaskThread.started[-1].cancel()
+        return real_read(addr, length)
+
+    monkeypatch.setattr(sample.view, "read", read)
+
+
+def test_cancelling_show_ledger_during_reconcile_stores_nothing(sample, monkeypatch):
+    patch_here(sample, 0x401010, b"\x90")
+    patch_here(sample, 0x401020, b"\x90")
+    sample.view.undo()  # a completed reconcile would disable the second patch and save
+    stored = sample.view.metadata_store[adapter.METADATA_KEY]
+    _cancel_while_reading(sample, monkeypatch)
+    plugin.show_ledger(sample.view)
+    (task,) = bn.BackgroundTaskThread.started
+    assert task.cancelled and task.error is None
+    assert bn.log.find("info", "Show Ledger cancelled")
+    assert not bn.reports and not bn.message_boxes
+    assert sample.view.metadata_store[adapter.METADATA_KEY] == stored
+    assert [patch.enabled for patch in ledger(sample)] == [True, True]
+    lock = adapter.session_lock(sample.view)
+    assert lock.acquire(blocking=False)
+    lock.release()
+
+
+def test_cancelling_a_scan_during_reconcile_stores_nothing(sample, monkeypatch):
+    patch_here(sample, 0x401010, b"\x90")
+    patch_here(sample, 0x401020, b"\x90")
+    sample.view.undo()
+    stored = sample.view.metadata_store[adapter.METADATA_KEY]
+    _cancel_while_reading(sample, monkeypatch)
+    scanned = []
+    monkeypatch.setattr(adapter, "scan_view", lambda *args, **kwargs: scanned.append(args) or [])
+    confirm_next()
+    plugin.scan_for_patches(sample.view)
+    (task,) = bn.BackgroundTaskThread.started
+    assert task.cancelled and task.error is None and task.found is None and scanned == []
+    assert bn.log.find("info", "scan cancelled")
+    assert sample.view.metadata_store[adapter.METADATA_KEY] == stored
+    assert adapter.session_lock(sample.view).acquire(blocking=False)
+    adapter.session_lock(sample.view).release()
+
+
+def test_a_huge_invalid_id_in_an_imported_file_gives_a_short_error(sample, tmp_path):
+    path = tmp_path / "hostile.json"
+    path.write_text(
+        '{"format":"patch-ledger","version":1,"patches":[{"id":"%s","addr":4096,"file_offset":0,"patched":"90"}]}'
+        % ("x" * (1 << 20))
+    )
+    bn.queue_answers("get_open_filename_input", str(path))
+    plugin.IMPORT_COMMANDS["json"](sample.view)
+    (text,) = error_texts()
+    assert text.startswith("Import JSON: patch #0: invalid patch id 'xxx") and "invalid patch id" in text
+    assert len(text) <= plugin._MAX_MESSAGE
+    assert bn.log.find("error", "invalid patch id") == [text]
+    assert ledger(sample) == [] and sample.raw_bytes(0, RAW_SIZE) == sample.original
+
+
+def test_messages_are_capped_in_the_log_and_the_message_box(sample):
+    text = "y" * 10_000_000
+    plugin._message(sample.view, "Patch Ledger", text, error=True)
+    (box,) = bn.message_boxes
+    suffix = f"... ({len(text) - plugin._MAX_MESSAGE} more characters)"
+    assert box["text"] == "y" * plugin._MAX_MESSAGE + suffix
+    assert bn.log.find("error", "yyy") == [box["text"]]
+    plugin._message(sample.view, "Patch Ledger", "z" * plugin._MAX_MESSAGE)
+    assert bn.message_boxes[-1]["text"] == "z" * plugin._MAX_MESSAGE  # at the limit: unchanged
+    assert bn.log.find("info", "zzz") == ["z" * plugin._MAX_MESSAGE]
+
+
 def test_group_names_with_control_characters_are_safe_choices(sample):
     patch_here(sample, 0x401010, b"\x90")
     manager = adapter.load_ledger(sample.view)

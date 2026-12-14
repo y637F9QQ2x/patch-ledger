@@ -580,14 +580,37 @@ def select_module(modules: Mapping[str, list[Patch]], module: str | None) -> lis
             return []
         if len(modules) == 1:
             return list(next(iter(modules.values())))
-        raise ParseError("file has patches for several modules: " + ", ".join(sorted(modules)))
+        raise ParseError("file has patches for several modules: " + _module_list(modules))
     if module in modules:
         return list(modules[module])
     matches = [patches for name, patches in modules.items() if name.lower() == module.lower()]
     if len(matches) == 1:
         return list(matches[0])
-    available = ", ".join(sorted(modules)) or "none"
-    raise ParseError(f"no patches for module {module!r} (file has: {available})")
+    available = _module_list(modules) or "none"
+    raise ParseError(f"no patches for module {_shown_name(module)} (file has: {available})")
+
+
+_LISTED_MODULES = 10
+"""Most module names an error message lists (keeps every message under 1 KiB)."""
+_SHOWN_NAME = 64
+"""Most characters of one module name an error message repeats."""
+
+
+def _shown_name(name: str) -> str:
+    """``repr`` of a bounded prefix of a module name taken from the input."""
+    return repr(name[:_SHOWN_NAME]) + ("..." if len(name) > _SHOWN_NAME else "")
+
+
+def _module_list(modules: Mapping[str, Any]) -> str:
+    """Sorted module names for an error message, bounded in count and length."""
+    names = sorted(modules)
+    listed = [
+        name if len(name) <= _SHOWN_NAME else name[:_SHOWN_NAME] + "..."
+        for name in names[:_LISTED_MODULES]
+    ]
+    if len(names) > _LISTED_MODULES:
+        listed.append(f"and {len(names) - _LISTED_MODULES} more")
+    return ", ".join(listed)
 
 
 class X64dbgFormat(PatchFormat):
