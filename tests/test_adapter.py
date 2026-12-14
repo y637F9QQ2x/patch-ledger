@@ -694,6 +694,46 @@ def test_import_disabled_and_already_applied(sample):
     assert summary.already_applied == 1 and summary.written == 0 and summary.added[0].enabled
 
 
+def test_import_relocates_patches_recorded_at_another_base(sample):
+    """A JSON ledger exported from a view at another base used to be written by its
+    recorded address, corrupting the bytes that address maps to now."""
+    exported = JSON.loads(JSON.dumps([Patch(0x401010, 0x410, sample.original[0x410:0x412], b"\x90\x90")]))
+    view = _rebased(sample, 0x1000)  # VA 0x401010 is now file offset 0x10
+    for verify in (False, True):
+        manager = PatchManager()
+        summary = adapter.import_patches(view, manager, exported, verify_original=verify)
+        (added,) = summary.added
+        assert not summary.mismatched
+        assert (added.addr, added.file_offset) == (0x402010, 0x410)
+        assert sample.raw_bytes(0x410, 2) == b"\x90\x90"
+        assert sample.raw_bytes(0x10, 2) == sample.original[0x10:0x12]
+        adapter.commit(view, manager, manager.revert_all())
+        assert sample.raw_bytes(0, RAW_SIZE) == sample.original
+    alias = Patch(0x401010, 0x410, sample.original[0x410:0x411], b"\xcc")  # still maps: kept as is
+    (kept,) = adapter.import_patches(sample.view, PatchManager(), [alias]).added
+    assert (kept.addr, kept.file_offset) == (0x401010, 0x410)
+
+
+def test_import_keeps_unknown_originals_of_patches_already_present(sample):
+    """An IPS patch whose bytes the view already holds used to record the patched
+    bytes as its original, so a revert 'restored' them and DIF dropped it silently."""
+    sample.raw.write(0x420, b"\x90\x90")
+    manager = PatchManager()
+    summary = adapter.import_patches(sample.view, manager, IPS.loads(IPS.dumps([Patch(UNMAPPED, 0x420, b"", b"\x90\x90")])))
+    (added,) = summary.added
+    assert summary.original_unknown == [added] and summary.already_applied == 1
+    assert added.original == b"" and added.enabled
+    with pytest.raises(LedgerError, match="original bytes are unknown"):
+        manager.set_enabled(added.patch_id, False)
+    with pytest.raises(LedgerError, match="original bytes are unknown"):
+        manager.revert(added.patch_id)
+    export = adapter.export_patches(sample.view, manager, DIF, str(sample.path) + ".dif")
+    assert (export.exported, export.skipped) == (0, 1)
+    fresh = PatchManager()
+    other = adapter.import_patches(sample.view, fresh, [Patch(0x401030, UNMAPPED, b"", b"\xcc")])
+    assert not other.original_unknown and other.added[0].original == sample.original[0x430:0x431]
+
+
 def test_import_unreadable_and_id_collisions(sample):
     manager = PatchManager()
     existing = Patch(0x401000, 0x400, sample.original[0x400:0x401], b"\x01", patch_id="taken")

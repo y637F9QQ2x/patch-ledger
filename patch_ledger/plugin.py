@@ -770,6 +770,12 @@ def _import_command(fmt: PatchFormat) -> Callable[[Any], None]:
                     f"{_plural(len(summary.unreadable), 'patch', 'es')} skipped because the bytes "
                     "could not be read."
                 )
+            if summary.original_unknown:
+                lines.append(
+                    f"{_plural(len(summary.original_unknown), 'patch', 'es')} already present "
+                    "without recorded original bytes; their original bytes are unknown, so they "
+                    "cannot be disabled or reverted."
+                )
             task.notify("\n".join(lines))
 
         _in_background(bv, title, work)

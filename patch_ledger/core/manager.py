@@ -19,7 +19,7 @@ import itertools
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Iterator
 
-from .address import split_file_range, split_va_range
+from .address import _file_map, _segment_list, _va_map
 from .errors import LedgerError, ParseError, UnknownPatchError
 from .formats import MAX_PATCHES, MAX_TOTAL_BYTES, patches_from_json, patches_to_json
 from .models import UNMAPPED, Patch, Segment, WriteOp, new_patch_id
@@ -43,8 +43,21 @@ _SEARCH_BUDGET = 1 << 20
 """Most member evaluations one reconcile spends searching flag assignments for overlap
 clusters (each candidate assignment costs readable members x cluster members)."""
 
+_SEARCH_CHECKPOINT = 64
+"""Candidate assignments the cluster search tries between two calls of ``checkpoint``."""
+
 _CHECKPOINT_INTERVAL = 1024
 """Patches handled between two calls of reconcile's ``checkpoint``."""
+
+_CHECKPOINT_BYTES = 1 << 22
+"""Work units (about one per byte read or compared) reconcile does between two extra
+calls of ``checkpoint``, so a few large patches cannot delay a cancellation either."""
+
+_SEGMENT_OVERHEAD = 64
+"""Work units charged per member and segment of a cluster view besides its bytes."""
+
+_BASE = -1
+"""Source index of a segment's base (original) bytes in a :class:`_ClusterView`."""
 
 
 def _canon(patch: Patch) -> tuple[str, int]:
@@ -71,12 +84,125 @@ def _describe(patch: Patch) -> str:
     return f"file offset {patch.file_offset:#x}"
 
 
-def _all_set(first: bytearray, second: bytearray) -> bool:
-    """True when every position is 1 in ``first`` or ``second`` (0/1 byte masks)."""
-    if not first:
+def _segments(ranges: list[tuple[int, int]]) -> list[tuple[int, int, list[int]]]:
+    """Cut the union of ``ranges`` (half-open, non-empty) at every range boundary.
+
+    Returns ``(low, high, covering)`` for every piece that some range covers, in
+    ascending order; ``covering`` lists the indices of the ranges covering the whole
+    piece in ascending order (no range covers only part of a piece).
+    """
+    bounds = sorted({point for pair in ranges for point in pair})
+    order = sorted(range(len(ranges)), key=lambda index: ranges[index][0])
+    pieces: list[tuple[int, int, list[int]]] = []
+    active: list[int] = []
+    cursor = 0
+    for low, high in zip(bounds, bounds[1:]):
+        active = [index for index in active if ranges[index][1] > low]
+        while cursor < len(order) and ranges[order[cursor]][0] <= low:
+            active.append(order[cursor])
+            cursor += 1
+        if active:
+            pieces.append((low, high, sorted(active)))
+    return pieces
+
+
+class _ClusterView:
+    """The observed bytes of one overlap cluster, matched against every layer once.
+
+    The cluster's range is cut at every member boundary (:func:`_segments`), so the
+    same members cover each segment throughout.  Under any flags a segment shows the
+    patched bytes of its last enabled covering member, else the original bytes of its
+    first covering member (unknown when that one has none), exactly as
+    :meth:`PatchManager._effective` builds them.  For every readable member and segment
+    the view records which of those sources equal the observed bytes (the original
+    bytes only when they are known), so testing a flag assignment does no byte work,
+    however large the patches are.
+    """
+
+    __slots__ = ("_covering", "_parts")
+
+    def __init__(
+        self,
+        members: list[Patch],
+        observed: dict[str, bytes | None],
+        charge: Callable[[int], None] | None = None,
+    ) -> None:
+        starts = [_canon(member)[1] for member in members]
+        ranges = [(start, start + member.size) for start, member in zip(starts, members)]
+        self._covering: list[list[str]] = []
+        self._parts: dict[str, list[tuple[int, frozenset[int]]]] = {}
+        for low, high, indices in _segments(ranges):
+            segment = len(self._covering)
+            self._covering.append([members[index].patch_id for index in indices])
+            units = high - low + _SEGMENT_OVERHEAD
+            groups: dict[bytes, list[str]] = {}
+            for index in indices:
+                seen = observed[members[index].patch_id]
+                if seen is not None:
+                    piece = seen[low - starts[index] : high - starts[index]]
+                    groups.setdefault(piece, []).append(members[index].patch_id)
+                if charge is not None:
+                    charge(units)
+            if not groups:
+                continue
+            found: dict[str, set[int]] = {patch_id: set() for group in groups.values() for patch_id in group}
+            for position, index in enumerate(indices):
+                piece = members[index].patched[low - starts[index] : high - starts[index]]
+                for patch_id in groups.get(piece, ()):
+                    found[patch_id].add(position)
+                if charge is not None:
+                    charge(units)
+            first, shift = members[indices[0]], starts[indices[0]]
+            if first.original:
+                for patch_id in groups.get(first.original[low - shift : high - shift], ()):
+                    found[patch_id].add(_BASE)
+            for patch_id, sources in found.items():
+                self._parts.setdefault(patch_id, []).append((segment, frozenset(sources)))
+
+    def _source(self, segment: int, flags: dict[str, bool]) -> int:
+        """Covering position whose patched bytes ``segment`` shows under ``flags``, or
+        :data:`_BASE` for its original bytes."""
+        covering = self._covering[segment]
+        for position in range(len(covering) - 1, -1, -1):
+            if flags[covering[position]]:
+                return position
+        return _BASE
+
+    def shows(self, patch_id: str, flags: dict[str, bool]) -> bool:
+        """True when ``flags`` make the readable member ``patch_id`` show exactly the
+        bytes observed in its range."""
+        return all(self._source(segment, flags) in sources for segment, sources in self._parts[patch_id])
+
+    def explains(self, patch_ids: Iterable[str], flags: dict[str, bool]) -> bool:
+        """True when ``flags`` explain the observed bytes of every member in ``patch_ids``."""
+        chosen: dict[int, int] = {}
+        for patch_id in patch_ids:
+            for segment, sources in self._parts[patch_id]:
+                if segment not in chosen:
+                    chosen[segment] = self._source(segment, flags)
+                if chosen[segment] not in sources:
+                    return False
         return True
-    merged = int.from_bytes(first, "little") | int.from_bytes(second, "little")
-    return b"\x00" not in merged.to_bytes(len(first), "little")
+
+
+class _Views:
+    """Cluster views built during one reconcile, keyed by cluster list identity."""
+
+    __slots__ = ("_charge", "_views", "observed")
+
+    def __init__(
+        self, observed: dict[str, bytes | None], charge: Callable[[int], None] | None
+    ) -> None:
+        self.observed = observed
+        self._charge = charge
+        self._views: dict[int, tuple[list[Patch], _ClusterView]] = {}
+
+    def get(self, members: list[Patch]) -> _ClusterView:
+        entry = self._views.get(id(members))
+        if entry is None or entry[0] is not members:
+            entry = (members, _ClusterView(members, self.observed, self._charge))
+            self._views[id(members)] = entry
+        return entry[1]
 
 
 def detect_conflicts(
@@ -185,6 +311,9 @@ class ReconcileResult:
 
 class PatchManager:
     """Ordered collection of patches with grouping, toggling and persistence."""
+
+    _views: _Views | None = None
+    """Cluster views of the reconcile in progress (None outside of :meth:`reconcile`)."""
 
     def __init__(self, patches: Iterable[Patch] = ()) -> None:
         self._patches: dict[str, Patch] = {}
@@ -460,16 +589,18 @@ class PatchManager:
         the view was rebased.  Patches without a file offset are left alone.  Returns
         the ids of the patches whose address changed.
         """
-        segment_list = list(segments)
+        segment_list = _segment_list(segments)
+        va_map = _va_map(segment_list)
+        file_map = _file_map(segment_list)
         changed: list[str] = []
         for patch in self._patches.values():
             if patch.file_offset == UNMAPPED:
                 continue
-            if patch.addr != UNMAPPED and split_va_range(patch.addr, patch.size, segment_list) == [
+            if patch.addr != UNMAPPED and va_map.split(patch.addr, patch.size) == [
                 (patch.addr, patch.file_offset, patch.size)
             ]:
                 continue
-            pieces = split_file_range(patch.file_offset, patch.size, segment_list)
+            pieces = file_map.split(patch.file_offset, patch.size)
             addr = pieces[0][1] if len(pieces) == 1 else UNMAPPED
             if addr != patch.addr:
                 patch.addr = addr
@@ -493,11 +624,26 @@ class PatchManager:
         call.  Patches that match neither state are reported as drifted and keep their
         flag.  This keeps the ledger consistent after an external undo/redo.
 
+        The observed bytes of each overlap cluster are matched against its layers once
+        (:class:`_ClusterView`), so trying a flag assignment costs no byte work and
+        large overlapping patches do not slow the passes or the search down.
+
         ``checkpoint`` is called every :data:`_CHECKPOINT_INTERVAL` patches of each
-        pass and once per searched cluster.  An exception it raises (such as a
-        cancellation) propagates; flags are only updated at the very end, so the
-        ledger is then left unchanged.
+        pass, once per searched cluster, every :data:`_SEARCH_CHECKPOINT` candidates
+        of the search and after every :data:`_CHECKPOINT_BYTES` bytes read or
+        compared.  An exception it raises (such as a cancellation) propagates; flags
+        are only updated at the very end, so the ledger is then left unchanged.
         """
+        work = [0]
+
+        def charge(units: int) -> None:
+            if checkpoint is None:
+                return
+            work[0] += units
+            if work[0] >= _CHECKPOINT_BYTES:
+                work[0] = 0
+                checkpoint()
+
         observed: dict[str, bytes | None] = {}
         for index, (patch_id, patch) in enumerate(self._patches.items()):
             if checkpoint is not None and not index % _CHECKPOINT_INTERVAL:
@@ -510,43 +656,46 @@ class PatchManager:
                 if len(data) != patch.size:
                     data = None
             observed[patch_id] = data
+            charge(patch.size)
         clusters = self._clusters()
         initial = {patch_id: patch.enabled for patch_id, patch in self._patches.items()}
         flags = dict(initial)
         order = list(self._patches)
-        for _ in range(2):
-            flipped = False
-            for index, patch_id in enumerate(reversed(order)):
+        self._views = _Views(observed, charge)
+        try:
+            for _ in range(2):
+                flipped = False
+                for index, patch_id in enumerate(reversed(order)):
+                    if checkpoint is not None and not index % _CHECKPOINT_INTERVAL:
+                        checkpoint()
+                    if observed[patch_id] is None:
+                        continue
+                    patch = self._patches[patch_id]
+                    members = clusters.get(patch_id)
+                    if self._shows(patch, members, observed, flags):
+                        continue
+                    flags[patch_id] = not flags[patch_id]
+                    if self._shows(patch, members, observed, flags):
+                        flipped = True
+                        continue
+                    flags[patch_id] = not flags[patch_id]
+                if not flipped:
+                    break
+            self._search_clusters(clusters, observed, flags, initial, checkpoint)
+            result = ReconcileResult()
+            for index, patch_id in enumerate(order):
                 if checkpoint is not None and not index % _CHECKPOINT_INTERVAL:
                     checkpoint()
-                seen = observed[patch_id]
-                if seen is None:
-                    continue
                 patch = self._patches[patch_id]
-                members = clusters.get(patch_id)
-                if seen == self._effective(patch, members, flags):
+                if observed[patch_id] is None:
+                    result.unreadable.append(patch_id)
                     continue
-                flags[patch_id] = not flags[patch_id]
-                if seen == self._effective(patch, members, flags):
-                    flipped = True
-                    continue
-                flags[patch_id] = not flags[patch_id]
-            if not flipped:
-                break
-        self._search_clusters(clusters, observed, flags, initial, checkpoint)
-        result = ReconcileResult()
-        for index, patch_id in enumerate(order):
-            if checkpoint is not None and not index % _CHECKPOINT_INTERVAL:
-                checkpoint()
-            patch = self._patches[patch_id]
-            seen = observed[patch_id]
-            if seen is None:
-                result.unreadable.append(patch_id)
-                continue
-            if flags[patch_id] != patch.enabled:
-                (result.enabled if flags[patch_id] else result.disabled).append(patch_id)
-            if seen != self._effective(patch, clusters.get(patch_id), flags):
-                result.drifted.append(patch_id)
+                if flags[patch_id] != patch.enabled:
+                    (result.enabled if flags[patch_id] else result.disabled).append(patch_id)
+                if not self._shows(patch, clusters.get(patch_id), observed, flags):
+                    result.drifted.append(patch_id)
+        finally:
+            self._views = None
         for patch_id in result.enabled + result.disabled:
             self._patches[patch_id].enabled = flags[patch_id]
         return result
@@ -694,41 +843,68 @@ class PatchManager:
     def _effective(
         self, patch: Patch, members: list[Patch] | None, flags: dict[str, bool]
     ) -> bytes | None:
-        """Bytes that ``patch``'s range shows under ``flags`` (None if unknown)."""
+        """Bytes that ``patch``'s range shows under ``flags`` (None if unknown).
+
+        Each byte shows the patched byte of the last enabled layer covering it, else
+        the original byte of the first layer covering it; it is unknown when that layer
+        has no original bytes (or no layer covers it).  The range is assembled per
+        segment (:func:`_segments`), so each byte is copied once whatever the depth.
+        """
         if not members:
             if flags[patch.patch_id]:
                 return patch.patched
             return patch.original or None
         _, start = _canon(patch)
-        size = patch.size
-        end = start + size
-        layers: list[tuple[Patch, int, int, int]] = []
+        end = start + patch.size
+        layers: list[tuple[Patch, int]] = []
+        ranges: list[tuple[int, int]] = []
         for member in members:
             _, member_start = _canon(member)
             low = max(start, member_start)
             high = min(end, member_start + member.size)
             if low < high:
-                layers.append((member, member_start, low, high))
-        result = bytearray(size)
-        base_known = bytearray(size)
-        for member, member_start, low, high in reversed(layers):
-            if member.original:
-                result[low - start : high - start] = member.original[
-                    low - member_start : high - member_start
-                ]
-                base_known[low - start : high - start] = b"\x01" * (high - low)
+                layers.append((member, member_start))
+                ranges.append((low, high))
+        result = bytearray(patch.size)
+        reached = start
+        for low, high, indices in _segments(ranges):
+            if low != reached:
+                return None  # bytes that no layer covers
+            reached = high
+            for index in reversed(indices):
+                member, member_start = layers[index]
+                if flags[member.patch_id]:
+                    source = member.patched
+                    break
             else:
-                base_known[low - start : high - start] = bytes(high - low)
-        covered = bytearray(size)
-        for member, member_start, low, high in layers:
-            if flags[member.patch_id]:
-                result[low - start : high - start] = member.patched[
-                    low - member_start : high - member_start
-                ]
-                covered[low - start : high - start] = b"\x01" * (high - low)
-        if not _all_set(base_known, covered):
+                member, member_start = layers[indices[0]]
+                if not member.original:
+                    return None
+                source = member.original
+            result[low - start : high - start] = source[low - member_start : high - member_start]
+        if reached != end:
             return None
         return bytes(result)
+
+    def _shows(
+        self,
+        patch: Patch,
+        members: list[Patch] | None,
+        observed: dict[str, bytes | None],
+        flags: dict[str, bool],
+    ) -> bool:
+        """True when ``flags`` explain the observed bytes of the readable ``patch``
+        (the same test as comparing them with :meth:`_effective`)."""
+        if not members:
+            return observed[patch.patch_id] == self._effective(patch, None, flags)
+        return self._view(members, observed).shows(patch.patch_id, flags)
+
+    def _view(self, members: list[Patch], observed: dict[str, bytes | None]) -> _ClusterView:
+        """The view of cluster ``members`` for ``observed``, reused within a reconcile."""
+        views = self._views
+        if views is None or views.observed is not observed:
+            return _ClusterView(members, observed)
+        return views.get(members)
 
     def _explains(
         self,
@@ -738,8 +914,8 @@ class PatchManager:
         flags: dict[str, bool],
     ) -> bool:
         """True when ``flags`` explain the observed bytes of every readable member."""
-        return all(
-            self._effective(member, members, flags) == observed[member.patch_id] for member in readable
+        return self._view(members, observed).explains(
+            (member.patch_id for member in readable), flags
         )
 
     def _search_clusters(
@@ -758,7 +934,7 @@ class PatchManager:
         candidates tried for all clusters together would exceed
         :data:`_SEARCH_BUDGET`, ``flags`` is left unchanged for that cluster.
         Unreadable members keep their flags.  ``checkpoint`` is called once per
-        cluster.
+        cluster and every :data:`_SEARCH_CHECKPOINT` candidates.
         """
         searched: set[int] = set()
         budget = [_SEARCH_BUDGET]
@@ -773,7 +949,9 @@ class PatchManager:
                 continue
             ids = [member.patch_id for member in readable]
             fallback = {patch_id: flags[patch_id] for patch_id in ids}
-            if not self._closest_explanation(members, readable, observed, flags, initial, budget):
+            if not self._closest_explanation(
+                members, readable, observed, flags, initial, budget, checkpoint
+            ):
                 flags.update(fallback)
 
     def _closest_explanation(
@@ -784,6 +962,7 @@ class PatchManager:
         flags: dict[str, bool],
         initial: dict[str, bool],
         budget: list[int],
+        checkpoint: Callable[[], None] | None = None,
     ) -> bool:
         """Set the readable members' flags to the explaining assignment closest to
         ``initial`` (fewest flips first); False when there is none (flags then hold
@@ -792,13 +971,18 @@ class PatchManager:
         ``budget[0]`` holds the member evaluations still allowed.  Each candidate
         costs ``len(readable) * len(members)``; the search gives up (returning False)
         as soon as the next candidate would cost more than what is left.
+        ``checkpoint`` is called every :data:`_SEARCH_CHECKPOINT` candidates.
         """
         ids = [member.patch_id for member in readable]
         cost = len(readable) * len(members)
+        tried = 0
         for count in range(len(ids) + 1):
             for chosen in itertools.combinations(ids, count):
                 if budget[0] < cost:
                     return False
+                if checkpoint is not None and tried and not tried % _SEARCH_CHECKPOINT:
+                    checkpoint()
+                tried += 1
                 budget[0] -= cost
                 for patch_id in ids:
                     flags[patch_id] = initial[patch_id] != (patch_id in chosen)

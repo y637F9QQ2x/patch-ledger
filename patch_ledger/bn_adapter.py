@@ -526,6 +526,9 @@ class ImportSummary:
     duplicates: int = 0
     mismatched: list[Patch] = field(default_factory=list)
     unreadable: list[Patch] = field(default_factory=list)
+    original_unknown: list[Patch] = field(default_factory=list)
+    """Added patches without recorded original bytes whose patched bytes the view
+    already held, so their original bytes stay unknown."""
 
 
 def import_patches(
@@ -540,8 +543,11 @@ def import_patches(
 ) -> ImportSummary:
     """Add parsed patches to the ledger and (optionally) apply them, as one undo step.
 
-    Missing locations are resolved through the view's segments and missing original
-    bytes are read from the view.  Patches already in the ledger before the import
+    Missing locations are resolved through the view's segments, and a patch whose
+    address no longer maps onto its file offset (it was recorded at another base) is
+    relocated by its file offset.  Missing original bytes are read from the view,
+    unless the view already holds the patched bytes: the original bytes then stay
+    unknown (listed in ``original_unknown``).  Patches already in the ledger before the import
     are skipped; patches of the same import may be layered on each other (a JSON
     file can hold an identical patch on top of a disabled one).  With
     ``verify_original``, a patch with recorded original bytes is skipped when the view
@@ -555,7 +561,7 @@ def import_patches(
     cancelling raises :class:`Cancelled` and reverts every write of the import.
     """
     summary = ImportSummary()
-    resolved = resolve(patches, segments_of(bv))
+    resolved = resolve(patches, segments_of(bv), recheck=True)
     same = {layer_key(patch) for patch in manager}  # the ledger before the import
     candidates = [patch for patch in resolved if layer_key(patch) not in same]
     summary.duplicates = len(resolved) - len(candidates)
@@ -572,8 +578,11 @@ def import_patches(
             if current is None:
                 summary.unreadable.append(patch)
                 continue
+            # Bytes that already hold the patch tell nothing about the original.
+            unknown = not patch.original and current == patch.patched
             if not patch.original:
-                patch = patch.copy(original=current)
+                if not unknown:
+                    patch = patch.copy(original=current)
             elif verify_original and current != patch.patched:
                 mask = covered.mask(patch)
                 if any(
@@ -593,6 +602,8 @@ def import_patches(
             else:
                 summary.written += apply_ops(bv, ops)
             summary.added.append(patch)
+            if unknown:
+                summary.original_unknown.append(patch)
         if progress is not None:
             progress(total, total)
         save_ledger(bv, manager)

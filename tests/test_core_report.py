@@ -160,3 +160,26 @@ class TestConflictLimit:
         markdown = render_markdown(patches, title="t", conflicts=conflicts)
         assert "not listed" not in markdown
         assert "not listed" not in render_text(patches, title="t", conflicts=conflicts)
+
+
+def test_reports_list_at_most_max_report_rows_patches():
+    """A 200,000-patch ledger used to become a 200,000-row table (14 MiB of Markdown)
+    that Show Ledger handed to the UI thread."""
+    from patch_ledger.core import report
+
+    count = report.MAX_REPORT_ROWS + 7
+    patches = [Patch(0x400000 + 4 * n, 4 * n, b"\x00\x01", b"\x90\x90") for n in range(count)]
+    conflicts = [(patches[0], patches[-1])]
+    markdown = render_markdown(patches, title="t", conflicts=conflicts)
+    text = render_text(patches, title="t", conflicts=conflicts)
+    rows = [line for line in markdown.splitlines() if line.startswith("| ") and line[2].isdigit()]
+    assert len(rows) == report.MAX_REPORT_ROWS
+    assert sum(1 for line in text.splitlines() if line.startswith("#")) == report.MAX_REPORT_ROWS
+    for rendered in (markdown, text):
+        assert f"{count} patches" in rendered  # the summary still counts every patch
+        assert "... 7 more patches not listed; export the ledger as JSON for the full list" in rendered
+        assert f"#1 (0x400000) overlaps #{count}" in rendered
+    one_more = patches[: report.MAX_REPORT_ROWS + 1]
+    assert "... 1 more patch not listed" in render_text(one_more, title="t")
+    exact = patches[: report.MAX_REPORT_ROWS]
+    assert "not listed" not in render_markdown(exact, title="t") + render_text(exact, title="t")

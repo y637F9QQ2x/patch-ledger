@@ -4,6 +4,7 @@ import random
 
 import pytest
 
+from patch_ledger.core import address as address_module
 from patch_ledger.core.address import (
     file_to_va,
     resolve,
@@ -198,3 +199,50 @@ def test_resolve_accepts_any_iterable_of_segments():
 def test_rejects_bad_input(call, error):
     with pytest.raises(error):
         call()
+
+
+def _random_segments(rng: random.Random) -> list[Segment]:
+    return [
+        Segment(rng.randrange(0, 0x200), rng.randrange(0, 0x200), rng.randrange(0, 0x60))
+        for _ in range(rng.randrange(0, 8))
+    ]
+
+
+def test_span_maps_split_exactly_like_the_per_range_scan():
+    """remap and resolve build one span map per call; it must map every range exactly
+    as split_va_range / split_file_range do (first segment wins on overlaps)."""
+    rng = random.Random(0x5EED)
+    for _ in range(2000):
+        segments = _random_segments(rng)
+        va_map, file_map = address_module._va_map(segments), address_module._file_map(segments)
+        for _ in range(8):
+            start, size = rng.randrange(0, 0x280), rng.randrange(1, 0x80)
+            assert va_map.split(start, size) == split_va_range(start, size, segments)
+            assert file_map.split(start, size) == split_file_range(start, size, segments)
+    with pytest.raises(ValueError):
+        address_module._va_map([]).split(0, 0)
+
+
+def test_resolve_does_not_rescan_the_segments_for_every_patch(monkeypatch):
+    """Each patch used to rebuild and linearly scan the whole segment list
+    (patches x segments work); the span map is built once per call."""
+    segments = [Segment(0x400000 + 0x1000 * k, 0x1000 * k, 0x1000) for k in range(2000)]
+    patches = [Patch(UNMAPPED, 0x7 * k, b"", b"\x90") for k in range(5000)]
+    scans: list[int] = []
+    real = address_module._split
+    monkeypatch.setattr(address_module, "_split", lambda *args: scans.append(1) or real(*args))
+    resolved = resolve_from_file(patches, segments)
+    by_va = resolve_from_va(resolved, segments)
+    assert [patch.addr for patch in resolved] == [0x400000 + 0x7 * k for k in range(5000)]
+    assert [patch.file_offset for patch in by_va] == [0x7 * k for k in range(5000)]
+    assert scans == []
+
+
+def test_resolve_recheck_relocates_patches_recorded_at_another_base():
+    rebased = [Segment(s.vaddr + 0x1000, s.file_offset, s.size) for s in SEGMENTS]
+    stale = Patch(0x401010, 0x410, b"\x00", b"\x90")
+    assert resolve([stale], rebased) == [stale]  # kept as-is without recheck
+    (moved,) = resolve([stale], rebased, recheck=True)
+    assert (moved.addr, moved.file_offset, moved.patch_id) == (0x402010, 0x410, stale.patch_id)
+    alias = Patch(0x402010, 0x410, b"\x00", b"\x90")
+    assert resolve([alias], rebased, recheck=True) == [alias]

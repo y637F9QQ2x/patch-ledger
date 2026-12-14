@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import random
 import re
 import time
@@ -835,6 +836,118 @@ def test_reconcile_checkpoint_aborts_without_changes():
         assert snapshot(copy) == before and all(patch.enabled for patch in copy)
 
 
+def _drifted_large_stack(depth: int, size: int) -> tuple[PatchManager, bytes]:
+    """``depth`` stacked ``size``-byte patches and bytes no flag assignment explains."""
+    manager = PatchManager(Patch(0, 0, bytes(size), bytes([v + 1]) * size) for v in range(depth))
+    return manager, b"\xee" + bytes([depth]) * (size - 1)
+
+
+@pytest.mark.parametrize("size", [1, 0x1000, 0x4000])
+def test_reconcile_after_an_undo_of_enable_all_on_large_stacked_patches(size):
+    """Ten stacked patches, only the bottom one enabled, then 'Enable All' undone: the
+    nine flags are reset whatever the patch size (a byte budget once gave up at 4 KiB
+    and reported all ten patches as drifted)."""
+    manager = PatchManager(Patch(0, 0, bytes(size), bytes([v + 1]) * size) for v in range(10))
+    patches = list(manager)
+    result = manager.reconcile(lambda patch: b"\x01" * size)
+    assert result.disabled == [patch.patch_id for patch in patches[1:]]
+    assert not result.enabled and not result.drifted
+    assert patches[0].enabled and not any(patch.enabled for patch in patches[1:])
+
+
+def test_reconcile_search_cost_does_not_grow_with_patch_size(monkeypatch):
+    """Ten overlapping 64 KiB patches made the search rebuild 10 x 64 KiB for each of
+    its 1,024 candidates (minutes for 1 MiB patches).  The observed bytes are now
+    matched against the layers once, so the whole search still runs, byte-free."""
+    manager, seen = _drifted_large_stack(10, 0x10000)
+    calls: list[int] = []
+    rebuilt: list[int] = []
+    real_explains = PatchManager._explains
+    real_effective = PatchManager._effective
+
+    def counting(self, members, readable, observed, flags):
+        calls.append(1)
+        return real_explains(self, members, readable, observed, flags)
+
+    def effective(self, patch, members, flags):
+        if members:
+            rebuilt.append(patch.size)
+        return real_effective(self, patch, members, flags)
+
+    monkeypatch.setattr(PatchManager, "_explains", counting)
+    monkeypatch.setattr(PatchManager, "_effective", effective)
+    result = manager.reconcile(lambda patch: seen)
+    assert len(calls) == 1 + 1024  # the cluster check, then every candidate
+    assert rebuilt == []  # no layer is rebuilt byte by byte while reconciling
+    assert not result.changed and len(result.drifted) == 10
+    assert all(patch.enabled for patch in manager)
+
+
+def test_reconcile_of_the_largest_cluster_is_fast_and_cancellable():
+    """64 stacked 1 MiB patches (the cluster and byte limits) with one drifted byte took
+    68 s with a 47 s gap between two checkpoint calls."""
+    manager, seen = _drifted_large_stack(MAX_CLUSTER_SIZE, 1 << 20)
+    polls: list[float] = []
+    started = time.perf_counter()
+    result = manager.reconcile(lambda patch: seen, checkpoint=lambda: polls.append(time.perf_counter()))
+    assert time.perf_counter() - started < REGRESSION_BOUND
+    assert not result.changed and len(result.drifted) == MAX_CLUSTER_SIZE
+    # 64 MiB read and 64 MiB matched: polled by bytes, not only once per 1,024 patches
+    assert len(polls) >= 2 * MAX_CLUSTER_SIZE * (1 << 20) // manager_module._CHECKPOINT_BYTES
+    top = bytes([MAX_CLUSTER_SIZE]) * (1 << 20)  # the drifted byte restored
+    started = time.perf_counter()
+    assert manager.reconcile(lambda patch: top) == ReconcileResult()
+    assert time.perf_counter() - started < REGRESSION_BOUND
+
+
+def test_reconcile_polls_checkpoint_by_bytes(monkeypatch):
+    """Large patches are polled for by the bytes they cost, not only per 1,024 patches."""
+    monkeypatch.setattr(manager_module, "_CHECKPOINT_BYTES", 1000)
+    manager = PatchManager(Patch(4000 * n, 4000 * n, bytes(2000), b"\x01" * 2000) for n in range(4))
+    manager.add_many(Patch(0, 0, bytes(1500), bytes([v + 2]) * 1500) for v in range(2))
+    polls: list[int] = []
+    memory = Memory(bytes(16000))
+    expected = manager.copy().reconcile(memory.read)
+    assert manager.copy().reconcile(memory.read, checkpoint=lambda: polls.append(1)) == expected
+    assert sorted(expected.disabled) == sorted(manager.patches) and not expected.drifted
+    # read: 1 + 11,000 bytes / 1,000; flip passes: 2; the cluster view (3 members over
+    # 2,000 bytes); the search: 1; result: 1
+    assert len(polls) > 1 + 11 + 2 + 1 + 1
+    for stop in range(len(polls)):
+        copy = manager.copy()
+        before = snapshot(copy)
+        calls: list[int] = []
+
+        def checkpoint() -> None:
+            calls.append(1)
+            if len(calls) > stop:
+                raise _Abort()
+
+        with pytest.raises(_Abort):
+            copy.reconcile(memory.read, checkpoint=checkpoint)
+        assert snapshot(copy) == before
+
+
+def test_reconcile_search_polls_checkpoint_between_candidates():
+    manager = _unexplained_stacks(1, 10)  # 1,024 candidates, none explains
+    polls: list[int] = []
+    manager.copy().reconcile(lambda patch: b"\xff", checkpoint=lambda: polls.append(1))
+    # read pass, one flip pass (nothing flips), the cluster and the result: 4; then one
+    # per 64 candidates after the first 64
+    assert len(polls) == 4 + 1024 // manager_module._SEARCH_CHECKPOINT - 1
+    before = snapshot(manager)
+    calls: list[int] = []
+
+    def checkpoint() -> None:
+        calls.append(1)
+        if len(calls) > 8:  # inside the search
+            raise _Abort()
+
+    with pytest.raises(_Abort):
+        manager.reconcile(lambda patch: b"\xff", checkpoint=checkpoint)
+    assert snapshot(manager) == before
+
+
 # ------------------------------------------------- reference implementations
 
 _ONES = re.compile(rb"\x01+")
@@ -877,6 +990,109 @@ def reference_remove(manager: PatchManager, patch_id: str) -> Patch:
             pending[low - start : high - start] = bytes(high - low)
     del patches[patch_id]
     return patch
+
+
+def reference_effective(patch: Patch, members: list[Patch] | None, flags: dict[str, bool]) -> bytes | None:
+    """PatchManager._effective as it was before it worked per segment (every layer
+    copied over the whole range)."""
+    if not members:
+        return patch.patched if flags[patch.patch_id] else (patch.original or None)
+    _, start = _canon(patch)
+    size = patch.size
+    end = start + size
+    layers = []
+    for member in members:
+        _, member_start = _canon(member)
+        low, high = max(start, member_start), min(end, member_start + member.size)
+        if low < high:
+            layers.append((member, member_start, low, high))
+    result = bytearray(size)
+    base_known = bytearray(size)
+    for member, member_start, low, high in reversed(layers):
+        if member.original:
+            result[low - start : high - start] = member.original[low - member_start : high - member_start]
+            base_known[low - start : high - start] = b"\x01" * (high - low)
+        else:
+            base_known[low - start : high - start] = bytes(high - low)
+    covered = bytearray(size)
+    for member, member_start, low, high in layers:
+        if flags[member.patch_id]:
+            result[low - start : high - start] = member.patched[low - member_start : high - member_start]
+            covered[low - start : high - start] = b"\x01" * (high - low)
+    if any(not known and not cover for known, cover in zip(base_known, covered)):
+        return None
+    return bytes(result)
+
+
+def reference_reconcile(manager: PatchManager, read) -> ReconcileResult:
+    """PatchManager.reconcile as it was before overlap clusters were matched once
+    (every test rebuilt the layers with :func:`reference_effective`)."""
+    patches = manager._patches
+    observed = {}
+    for patch_id, patch in patches.items():
+        data = read(patch)
+        observed[patch_id] = bytes(data) if data is not None and len(data) == patch.size else None
+    clusters = manager._clusters()
+    initial = {patch_id: patch.enabled for patch_id, patch in patches.items()}
+    flags = dict(initial)
+    order = list(patches)
+
+    def explains(members, readable):
+        return all(reference_effective(member, members, flags) == observed[member.patch_id] for member in readable)
+
+    for _ in range(2):
+        flipped = False
+        for patch_id in reversed(order):
+            seen = observed[patch_id]
+            if seen is None:
+                continue
+            patch, members = patches[patch_id], clusters.get(patch_id)
+            if seen == reference_effective(patch, members, flags):
+                continue
+            flags[patch_id] = not flags[patch_id]
+            if seen == reference_effective(patch, members, flags):
+                flipped = True
+                continue
+            flags[patch_id] = not flags[patch_id]
+        if not flipped:
+            break
+    budget = manager_module._SEARCH_BUDGET
+    searched = set()
+    for members in clusters.values():
+        if id(members) in searched:
+            continue
+        searched.add(id(members))
+        readable = [member for member in members if observed[member.patch_id] is not None]
+        if len(readable) > manager_module._SEARCH_LIMIT or explains(members, readable):
+            continue
+        ids = [member.patch_id for member in readable]
+        fallback = {patch_id: flags[patch_id] for patch_id in ids}
+        cost = len(readable) * len(members)
+        solved = False
+        for chosen in itertools.chain.from_iterable(itertools.combinations(ids, n) for n in range(len(ids) + 1)):
+            if budget < cost:
+                break
+            budget -= cost
+            for patch_id in ids:
+                flags[patch_id] = initial[patch_id] != (patch_id in chosen)
+            if explains(members, readable):
+                solved = True
+                break
+        if not solved:
+            flags.update(fallback)
+    result = ReconcileResult()
+    for patch_id in order:
+        patch, seen = patches[patch_id], observed[patch_id]
+        if seen is None:
+            result.unreadable.append(patch_id)
+            continue
+        if flags[patch_id] != patch.enabled:
+            (result.enabled if flags[patch_id] else result.disabled).append(patch_id)
+        if seen != reference_effective(patch, clusters.get(patch_id), flags):
+            result.drifted.append(patch_id)
+    for patch_id in result.enabled + result.disabled:
+        patches[patch_id].enabled = flags[patch_id]
+    return result
 
 
 def reference_conflicts(patches) -> list[tuple[Patch, Patch]]:
@@ -945,6 +1161,58 @@ def test_coverage_index_equals_coverage():
             assert index.mask(patch) == manager.coverage(patch)
             manager.add(patch)
             index.add(patch)
+
+
+def test_effective_equals_the_reference():
+    rng = random.Random(0xEFFE)
+    for _ in range(300):
+        manager = random_ledger(rng, rng.randrange(1, 16), span=rng.choice((8, 24, 64)))
+        clusters = manager._clusters()
+        for _ in range(4):
+            flags = {patch.patch_id: rng.random() < 0.5 for patch in manager}
+            for patch in manager:
+                members = clusters.get(patch.patch_id)
+                assert manager._effective(patch, members, flags) == reference_effective(patch, members, flags)
+    lone = Patch(0, 0, b"\x01\x02", b"\x03\x04")
+    other = Patch(1, 1, b"\x05", b"\x06")
+    apart = Patch(8, 8, b"\x05", b"\x06")
+    flags = {lone.patch_id: False, other.patch_id: True, apart.patch_id: True}
+    for members in ([other], [apart]):  # bytes of the range that no listed layer covers
+        assert PatchManager()._effective(lone, members, flags) is None
+        assert reference_effective(lone, members, flags) is None
+
+
+def test_reconcile_equals_the_reference():
+    """Random ledgers read back in random flag states (some bytes drifted, some ranges
+    unreadable) reconcile exactly as when every test rebuilt the layers."""
+    rng = random.Random(0xA11C)
+    searched = 0
+    for _ in range(1500):
+        manager = random_ledger(rng, rng.randrange(1, 14), span=rng.choice((6, 12, 30)))
+        clusters = manager._clusters()
+        state = {patch.patch_id: rng.random() < 0.5 for patch in manager}
+        observed: dict[str, bytes | None] = {}
+        for patch in manager:
+            value = reference_effective(patch, clusters.get(patch.patch_id), state)
+            roll = rng.random()
+            if value is None or roll < 0.08:
+                value = None if rng.random() < 0.5 else bytes(rng.getrandbits(8) for _ in range(patch.size))
+            elif roll < 0.2:
+                drifted = bytearray(value)
+                drifted[rng.randrange(len(drifted))] ^= 1 + rng.randrange(255)
+                value = bytes(drifted)
+            observed[patch.patch_id] = value
+        for members in clusters.values():  # also outside of a reconcile
+            readable = [member for member in members if observed[member.patch_id] is not None]
+            assert manager._explains(members, readable, observed, state) == all(
+                reference_effective(member, members, state) == observed[member.patch_id] for member in readable
+            )
+        reference = manager.copy()
+        expected = reference_reconcile(reference, lambda patch: observed[patch.patch_id])
+        assert manager.reconcile(lambda patch: observed[patch.patch_id]) == expected
+        assert snapshot(manager) == snapshot(reference)
+        searched += bool(expected.changed and clusters)
+    assert searched > 300
 
 
 def test_layer_key_matches_find_same():

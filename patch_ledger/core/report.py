@@ -10,6 +10,7 @@ from .models import UNMAPPED, Patch
 
 __all__ = [
     "MAX_CONFLICT_LINES",
+    "MAX_REPORT_ROWS",
     "STATE_DISABLED",
     "STATE_DRIFTED",
     "STATE_ENABLED",
@@ -27,9 +28,20 @@ STATE_UNREADABLE = "unreadable"
 MAX_CONFLICT_LINES = 1000
 """Most overlapping pairs a report lists; further pairs are summarised in one line."""
 
+MAX_REPORT_ROWS = 5000
+"""Most patches a report lists; further patches are summarised in one line."""
+
 _PREVIEW = 16
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _NOT_LISTED = "... further overlapping pairs not listed"
+
+
+def _rows_not_listed(patches: Sequence[Patch]) -> str:
+    rest = len(patches) - MAX_REPORT_ROWS
+    return (
+        f"... {rest} more patch{'es' if rest != 1 else ''} not listed; "
+        "export the ledger as JSON for the full list"
+    )
 
 
 def patch_state(patch: Patch, drifted: Collection[str] = (), unreadable: Collection[str] = ()) -> str:
@@ -119,13 +131,13 @@ def render_markdown(
     unreadable: Collection[str] = (),
     conflicts: Iterable[tuple[Patch, Patch]] = (),
 ) -> str:
-    """Markdown table of ``patches`` (numbered from 1) plus a conflict list of at most
-    :data:`MAX_CONFLICT_LINES` pairs."""
+    """Markdown table of at most :data:`MAX_REPORT_ROWS` of ``patches`` (numbered from
+    1) plus a conflict list of at most :data:`MAX_CONFLICT_LINES` pairs."""
     lines = [f"# {_md(title)}", "", _summary(patches, drifted, unreadable), ""]
     if patches:
         lines.append("| # | State | Address | File offset | Size | Original | Patched | Group | Note |")
         lines.append("|---:|---|---|---|---:|---|---|---|---|")
-        for number, patch in enumerate(patches, 1):
+        for number, patch in enumerate(patches[:MAX_REPORT_ROWS], 1):
             original = hex_preview(patch.original, _PREVIEW) if patch.original else "?"
             cells = [
                 str(number),
@@ -140,6 +152,9 @@ def render_markdown(
             ]
             lines.append("| " + " | ".join(cells) + " |")
         lines.append("")
+        if len(patches) > MAX_REPORT_ROWS:
+            lines.append(_rows_not_listed(patches))
+            lines.append("")
     rows = _conflict_lines(patches, conflicts)
     if rows:
         lines.append("## Conflicts")
@@ -164,7 +179,7 @@ def render_text(
 ) -> str:
     """Plain-text equivalent of :func:`render_markdown`."""
     lines = [title, "=" * len(title), _summary(patches, drifted, unreadable), ""]
-    for number, patch in enumerate(patches, 1):
+    for number, patch in enumerate(patches[:MAX_REPORT_ROWS], 1):
         original = hex_preview(patch.original, _PREVIEW) if patch.original else "?"
         details = [
             f"#{number}",
@@ -180,6 +195,8 @@ def render_text(
         if patch.note:
             details.append(f"note={patch.note!r}")
         lines.append(" ".join(details))
+    if len(patches) > MAX_REPORT_ROWS:
+        lines.append(_rows_not_listed(patches))
     rows = _conflict_lines(patches, conflicts)
     if rows:
         lines.append("")
