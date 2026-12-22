@@ -44,13 +44,13 @@ repository into the Binary Ninja user plugins folder.
 - *Show Ledger* opens a report with each patch's state, address, file offset, size,
   original and patched bytes, group and note. Patches whose bytes were changed after
   they were recorded are marked `modified`, and overlapping patches are listed as
-  conflicts.
+  conflicts. The last column links to each patch's address; click it to navigate there.
 
 **Import and export**
 
 | Format | Locations used | Notes |
 |---|---|---|
-| IPS | file offsets | `PATCH` ... `EOF`. Offsets up to `0xFFFFFF`, records split at `0xFFFF` bytes, runs of 16+ identical bytes written as RLE records (can be turned off). A record never starts at `0x454F46` (it would read as `EOF`). A 3-byte truncation value after `EOF` is accepted on import and ignored. |
+| IPS | file offsets | `PATCH` ... `EOF`. Offsets up to `0xFFFFFF`, records split at `0xFFFF` bytes, runs of 16+ identical bytes written as RLE records (can be turned off). A record never starts at `0x454F46` (it would read as `EOF`). A 3-byte truncation value after `EOF` is accepted on import and ignored; the import message and the log say so. |
 | IPS32 | file offsets | `IPS32` ... `EEOF`, 4-byte offsets; same rules, avoiding offset `0x45454F46`. |
 | IDA DIF | file offsets | Header line, blank line, file name, then one `OFFSET: OLD NEW` line per changed byte. |
 | x64dbg 1337 | virtual addresses | `>module` lines followed by `RVA:OLD->NEW` per changed byte, RVAs relative to the image base. On import a file with one module is used as is; with several modules the one named like the open file is used, otherwise you are asked to choose. |
@@ -133,7 +133,9 @@ one layer therefore leaves the other layers intact.
 - Exports are not limited. When an export is larger than the import limits, the export
   message says "Patch Ledger cannot import this file back (it exceeds the import
   limits)."; the file itself is still valid for other tools.
-- *Show Ledger* lists at most 1,000 overlapping pairs.
+- *Show Ledger* lists at most 5,000 patches; the rest are summarised in one line
+  (export the ledger as JSON for the full list). It lists at most 1,000 overlapping
+  pairs.
 - A ledger saved by a newer Patch Ledger release is left untouched; commands report
   that the plugin needs an update.
 

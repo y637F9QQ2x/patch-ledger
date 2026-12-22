@@ -6,6 +6,7 @@ from patch_ledger.core.formats import patches_from_json, patches_to_json
 from patch_ledger.core.manager import detect_conflicts
 from patch_ledger.core.models import UNMAPPED, Patch
 from patch_ledger.core.report import (
+    LINK_PREFIX,
     MAX_CONFLICT_LINES,
     STATE_DISABLED,
     STATE_DRIFTED,
@@ -193,3 +194,25 @@ def test_reports_list_at_most_max_report_rows_patches():
     assert "... 1 more patch not listed" in render_text(one_more, title="t")
     exact = patches[: report.MAX_REPORT_ROWS]
     assert "not listed" not in render_markdown(exact, title="t") + render_text(exact, title="t")
+
+
+class TestAddressLinks:
+    def test_links_add_a_go_column_and_leave_the_rest_unchanged(self):
+        first, second, third = _ledger()
+        plain = render_markdown([first, second, third], title="t").splitlines()
+        linked = render_markdown([first, second, third], title="t", links=True).splitlines()
+        assert len(plain) == len(linked)
+        assert LINK_PREFIX == "binaryninja://?expr="
+        header = "| # | State | Address | File offset | Size | Original | Patched | Group | Note | Go |"
+        assert header in linked and "|---:|---|---|---|---:|---|---|---|---|---|" in linked
+        row = "| 1 | enabled | 0x401000 | 0x400 | 2 | `74 05` | `EB 05` | crack | skip check |"
+        assert row in plain and f"{row} [0x401000](binaryninja://?expr=0x401000) |" in linked
+        unmapped = next(line for line in linked if line.startswith("| 2 |"))
+        assert unmapped.endswith("|  |  | - |")
+        for before, after in zip(plain, linked):
+            assert after.startswith(before[:-1]) or after == before
+
+    def test_links_are_off_by_default_and_absent_from_text(self):
+        patches = list(_ledger())
+        assert "binaryninja://" not in render_markdown(patches, title="t")
+        assert "binaryninja://" not in render_text(patches, title="t")

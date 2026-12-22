@@ -6,7 +6,7 @@ import pytest
 
 from patch_ledger.core.differ import apply_patches, coalesce, diff_bytes, merge_runs
 from patch_ledger.core.errors import LedgerError
-from patch_ledger.core.models import UNMAPPED, Patch
+from patch_ledger.core.models import MAX_NOTE_LENGTH, UNMAPPED, Patch
 
 
 def _summary(patches):
@@ -260,3 +260,20 @@ class TestApplyPatches:
             apply_patches(b"\x00", [], space="va")
         with pytest.raises(TypeError):
             apply_patches("text", [])  # type: ignore[arg-type]
+
+
+class TestMergedNoteLimit:
+    def test_overlong_merged_notes_end_with_a_marker_within_the_limit(self):
+        notes = ["a" * 3000, "b" * 3000, "c" * 10]
+        patches = [Patch(index, index, b"", b"\x00", note=note) for index, note in enumerate(notes)]
+        (merged,) = coalesce(patches)
+        joined = "; ".join(notes)
+        assert len(merged.note) == MAX_NOTE_LENGTH
+        assert merged.note.endswith(f" ... (cut: {len(joined)} characters from 3 notes)")
+        assert joined.startswith(merged.note[: MAX_NOTE_LENGTH - 64])
+
+    def test_merged_notes_that_fit_are_joined_unchanged(self):
+        notes = ["a" * 2000, "b" * (MAX_NOTE_LENGTH - 2002)]
+        patches = [Patch(index, index, b"", b"\x00", note=note) for index, note in enumerate(notes)]
+        (merged,) = coalesce(patches)
+        assert merged.note == "; ".join(notes) and len(merged.note) == MAX_NOTE_LENGTH

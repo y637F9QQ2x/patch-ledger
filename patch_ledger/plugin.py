@@ -16,7 +16,7 @@ import binaryninja as bn
 from . import bn_adapter as adapter
 from .core.address import resolve_from_va
 from .core.errors import LedgerError, PatchLedgerError
-from .core.formats import DIF, IPS, IPS32, JSON, X64DBG, PatchFormat, select_module
+from .core.formats import DIF, IPS, IPS32, JSON, X64DBG, IPSFormat, PatchFormat, select_module
 from .core.hexutil import parse_hex_bytes
 from .core.manager import PatchManager, ReconcileResult
 from .core.models import MAX_GROUP_LENGTH, MAX_NOTE_LENGTH, UNMAPPED, Patch
@@ -440,7 +440,7 @@ def show_ledger(bv: Any) -> None:
             "unreadable": set(sync.unreadable),
             "conflicts": conflicts,
         }
-        markdown = render_markdown(patches, **options)
+        markdown = render_markdown(patches, links=True, **options)
         text = render_text(patches, **options)
         _on_main_thread(lambda: bn.show_markdown_report(title, markdown, text))
 
@@ -750,15 +750,27 @@ def _choose_module(bv: Any, names: list[str]) -> str | None:
     return names[index]
 
 
-def _read_patches(bv: Any, fmt: PatchFormat, path: str) -> list[Patch]:
+def _read_patches(bv: Any, fmt: PatchFormat, path: str) -> tuple[list[Patch], int | None]:
     """Read and parse a patch file (x64dbg files are parsed once; the module is asked
-    for on the main thread when the choice is not obvious)."""
+    for on the main thread when the choice is not obvious).
+
+    Returns the patches and, for IPS and IPS32, the output size the file's truncation
+    suffix asks for (``None`` when there is none or the format has no such suffix)."""
     data = adapter.read_patch_file(path)
+    if isinstance(fmt, IPSFormat):
+        return fmt.loads_with_truncation(data)
     if fmt.name != "x64dbg":
-        return fmt.loads(data)
+        return fmt.loads(data), None
     modules = X64DBG.loads_modules(data)
     module = _ask_on_main_thread(lambda: _choose_module(bv, list(modules)))
-    return X64DBG.rebase(select_module(modules, module), adapter.image_base_of(bv))
+    return X64DBG.rebase(select_module(modules, module), adapter.image_base_of(bv)), None
+
+
+def _truncation_notice(label: str, truncation: int) -> str:
+    return (
+        f"The {label} file asks to truncate the output to {truncation:#x} ({truncation}) bytes; "
+        "Patch Ledger does not change the file size, so this request was ignored."
+    )
 
 
 def _import_command(fmt: PatchFormat) -> Callable[[Any], None]:
@@ -772,7 +784,9 @@ def _import_command(fmt: PatchFormat) -> Callable[[Any], None]:
         verify_original = _setting(SETTING_VERIFY_ON_IMPORT, True)
 
         def work(task: _LedgerTask) -> None:
-            patches = _read_patches(bv, fmt, path)
+            patches, truncation = _read_patches(bv, fmt, path)
+            if truncation is not None:
+                adapter.get_logger(bv).log_warn(_truncation_notice(label, truncation))
             if not patches:
                 raise LedgerError(f"{os.path.basename(path)} contains no patches")
             task.check_cancelled()
@@ -808,6 +822,8 @@ def _import_command(fmt: PatchFormat) -> Callable[[Any], None]:
                     "without recorded original bytes; their original bytes are unknown, so they "
                     "cannot be disabled or reverted."
                 )
+            if truncation is not None:
+                lines.append(_truncation_notice(label, truncation))
             task.notify("\n".join(lines))
 
         _in_background(bv, title, work)

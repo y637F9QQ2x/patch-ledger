@@ -9,6 +9,7 @@ from .hexutil import hex_preview
 from .models import UNMAPPED, Patch
 
 __all__ = [
+    "LINK_PREFIX",
     "MAX_CONFLICT_LINES",
     "MAX_REPORT_ROWS",
     "STATE_DISABLED",
@@ -30,6 +31,9 @@ MAX_CONFLICT_LINES = 1000
 
 MAX_REPORT_ROWS = 5000
 """Most patches a report lists; further patches are summarised in one line."""
+
+LINK_PREFIX = "binaryninja://?expr="
+"""URL prefix Binary Ninja's report view navigates to (``render_markdown(links=True)``)."""
 
 _PREVIEW = 16
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -59,6 +63,13 @@ def patch_state(patch: Patch, drifted: Collection[str] = (), unreadable: Collect
 
 def _location(value: int) -> str:
     return "-" if value == UNMAPPED else f"{value:#x}"
+
+
+def _link(addr: int) -> str:
+    """Markdown link that navigates Binary Ninja to ``addr`` (``-`` when unmapped)."""
+    if addr == UNMAPPED:
+        return "-"
+    return f"[{addr:#x}]({LINK_PREFIX}{addr:#x})"
 
 
 def _printable(text: str) -> str:
@@ -134,13 +145,23 @@ def render_markdown(
     drifted: Collection[str] = (),
     unreadable: Collection[str] = (),
     conflicts: Iterable[tuple[Patch, Patch]] = (),
+    links: bool = False,
 ) -> str:
     """Markdown table of at most :data:`MAX_REPORT_ROWS` of ``patches`` (numbered from
-    1) plus a conflict list of at most :data:`MAX_CONFLICT_LINES` pairs."""
+    1) plus a conflict list of at most :data:`MAX_CONFLICT_LINES` pairs.
+
+    With ``links``, a last ``Go`` column holds a ``binaryninja://?expr=`` link to each
+    patch's address (``-`` for patches without one), so a click in Binary Ninja's
+    report view navigates to the patch.  The other columns are unchanged."""
     lines = [f"# {_md(title)}", "", _summary(patches, drifted, unreadable), ""]
     if patches:
-        lines.append("| # | State | Address | File offset | Size | Original | Patched | Group | Note |")
-        lines.append("|---:|---|---|---|---:|---|---|---|---|")
+        header = "| # | State | Address | File offset | Size | Original | Patched | Group | Note |"
+        rule = "|---:|---|---|---|---:|---|---|---|---|"
+        if links:
+            header += " Go |"
+            rule += "---|"
+        lines.append(header)
+        lines.append(rule)
         for number, patch in enumerate(patches[:MAX_REPORT_ROWS], 1):
             original = hex_preview(patch.original, _PREVIEW) if patch.original else "?"
             cells = [
@@ -154,6 +175,8 @@ def render_markdown(
                 _md(patch.group),
                 _md(patch.note),
             ]
+            if links:
+                cells.append(_link(patch.addr))
             lines.append("| " + " | ".join(cells) + " |")
         lines.append("")
         if len(patches) > MAX_REPORT_ROWS:

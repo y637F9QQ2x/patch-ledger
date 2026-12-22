@@ -151,6 +151,13 @@ def test_manifest_file_encoding():
     json.loads(raw)
 
 
+def test_manifest_is_lf_and_canonically_formatted():
+    """plugin.json is LF only and exactly json.dumps(indent=2, ensure_ascii=False) + LF."""
+    raw = _read("plugin.json")
+    assert "\r" not in raw
+    assert raw == json.dumps(json.loads(raw), indent=2, ensure_ascii=False) + "\n"
+
+
 def test_repository_layout():
     for name in ("plugin.json", "LICENSE", "README.md", "__init__.py", ".gitignore", "pyproject.toml"):
         assert os.path.isfile(os.path.join(ROOT, name)), name

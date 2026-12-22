@@ -122,6 +122,9 @@ def _text_input(data: Any, *, strict: bool) -> str:
         text = data
     elif isinstance(data, (bytes, bytearray, memoryview)):
         raw = bytes(data)
+        # Refuse oversized input before decoding it (streams are capped by _read_input).
+        if len(raw) > MAX_INPUT_SIZE:
+            raise ParseError(f"input is larger than {MAX_INPUT_SIZE} bytes")
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
@@ -311,7 +314,8 @@ class IPSFormat(PatchFormat):
     """Classic IPS: ``PATCH``, records of 3-byte offset + 2-byte size + data, ``EOF``.
 
     A record with size 0 is an RLE record (2-byte run length + 1 value byte).  An
-    optional 3-byte truncation suffix after ``EOF`` is accepted and ignored.
+    optional 3-byte truncation suffix after ``EOF`` is accepted and ignored (its value
+    is reported by :meth:`loads_with_truncation`).
     Because a record offset of 0x454F46 would read as ``EOF``, the writer never starts
     a record there: it moves the boundary back one byte, using the neighbouring patch
     bytes or the ``read_byte`` callback for the byte at 0x454F45.
@@ -433,6 +437,16 @@ class IPSFormat(PatchFormat):
 
     def loads(self, data: Any) -> list[Patch]:
         """Parse IPS data; records are merged into disjoint patches (later records win)."""
+        return self.loads_with_truncation(data)[0]
+
+    def loads_with_truncation(self, data: Any) -> tuple[list[Patch], int | None]:
+        """Like :meth:`loads`, but also return the truncation size after ``EOF``.
+
+        The second item is the output file size the patch file asks for (the optional
+        suffix after the end marker), or ``None`` when the file has no such suffix.
+        Patch Ledger never changes the file size; callers can tell the user that the
+        request was ignored.
+        """
         raw = _binary_input(data)
         magic = self.magic
         if raw[: len(magic)] != magic:
@@ -442,13 +456,17 @@ class IPSFormat(PatchFormat):
         position = len(magic)
         records: list[tuple[int, bytes]] = []
         total = 0
+        truncation: int | None = None
         while True:
             if position + size_of_offset > length:
                 raise ParseError("unexpected end of data before the EOF marker")
             if raw[position : position + size_of_offset] == self.eof:
                 position += size_of_offset
                 trailing = length - position
-                if trailing in (0, self.truncate_size):
+                if trailing == self.truncate_size:
+                    truncation = int.from_bytes(raw[position:], "big")
+                    break
+                if trailing == 0:
                     break
                 raise ParseError(f"{trailing} unexpected bytes after the EOF marker")
             record_at = position
@@ -484,7 +502,8 @@ class IPSFormat(PatchFormat):
         runs = merge_runs(records)
         if len(runs) > MAX_PATCHES:
             raise ParseError(f"more than {MAX_PATCHES} separate patches")
-        return [Patch(UNMAPPED, offset, b"", payload) for offset, payload in runs]
+        patches = [Patch(UNMAPPED, offset, b"", payload) for offset, payload in runs]
+        return patches, truncation
 
 
 class IPS32Format(IPSFormat):

@@ -191,6 +191,17 @@ def coalesce(patches: Iterable[Patch]) -> list[Patch]:
     return result
 
 
+def _join_notes(notes: Sequence[str]) -> str:
+    """Join distinct notes with ``"; "``; when the result exceeds
+    :data:`~.models.MAX_NOTE_LENGTH`, cut it and end with an explicit marker that
+    stays within the limit (never a silent cut)."""
+    joined = "; ".join(notes)
+    if len(joined) <= MAX_NOTE_LENGTH:
+        return joined
+    marker = f" ... (cut: {len(joined)} characters from {len(notes)} notes)"
+    return joined[: MAX_NOTE_LENGTH - len(marker)] + marker
+
+
 def _merge_cluster(
     key: tuple[str, int | None], cluster: list[tuple[int, int, Patch]], end: int
 ) -> Patch:
@@ -226,7 +237,7 @@ def _merge_cluster(
         original=bytes(original) if _covers(known, length) else b"",
         patched=bytes(patched),
         group=first.group,
-        note="; ".join(notes)[:MAX_NOTE_LENGTH],
+        note=_join_notes(notes),
         enabled=first.enabled,
         patch_id=first.patch_id,
     )

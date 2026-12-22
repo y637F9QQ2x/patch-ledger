@@ -1162,3 +1162,37 @@ def test_headless_scan_uses_the_stored_path_without_asking(sample):
     assert bn.message_boxes == []
     (task,) = bn.BackgroundTaskThread.started
     assert task.path == sample.path and task.error is None
+
+
+def test_show_ledger_links_each_patch_address(sample):
+    patch_here(sample, 0x401010, b"\x90")
+    plugin.show_ledger(sample.view)
+    (report,) = bn.reports
+    assert "| 1 | enabled | 0x401010 |" in report["contents"]
+    assert "| [0x401010](binaryninja://?expr=0x401010) |" in report["contents"]
+    assert "binaryninja://" not in report["plaintext"]
+
+
+@pytest.mark.parametrize("name, size", [("ips", 3), ("ips32", 4)])
+def test_import_reports_an_ignored_truncation_request(sample, tmp_path, name, size):
+    fmt = FORMATS[name]
+    byte = flip(sample.original[0x410:0x411])
+    body = 0x410.to_bytes(fmt.offset_size, "big") + b"\x00\x01" + byte
+    path = tmp_path / f"cut{fmt.extension}"
+    path.write_bytes(fmt.magic + body + fmt.eof + (0x1000).to_bytes(size, "big"))
+    bn.queue_answers("get_open_filename_input", str(path))
+    plugin.IMPORT_COMMANDS[name](sample.view)
+    assert sample.raw_bytes(0x410, 1) == byte
+    expected = "asks to truncate the output to 0x1000 (4096) bytes; Patch Ledger does not change the file size"
+    assert expected in info_texts()[-1]
+    assert bn.log.find("warn", expected)
+
+
+def test_import_without_truncation_suffix_says_nothing_about_it(sample, tmp_path):
+    byte = flip(sample.original[0x410:0x411])
+    path = tmp_path / "plain.ips"
+    path.write_bytes(b"PATCH" + bytes.fromhex("000410 0001") + byte + b"EOF")
+    bn.queue_answers("get_open_filename_input", str(path))
+    plugin.IMPORT_COMMANDS["ips"](sample.view)
+    assert "truncate" not in info_texts()[-1]
+    assert not bn.log.find("warn", "truncate")

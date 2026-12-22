@@ -1071,3 +1071,60 @@ def test_x64dbg_rebase_matches_loads():
             X64DBG.rebase(rvas, bad)  # type: ignore[arg-type]
     with pytest.raises(ParseError, match="overflows"):
         X64DBG.rebase([Patch(0xFFFFFFFFFFFFFFF0, UNMAPPED, b"", b"\x01")], 0x100)
+
+
+class TestTruncationSuffix:
+    def test_ips_reports_the_requested_size(self):
+        body = b"PATCH" + bytes.fromhex("000010 0001 aa") + b"EOF"
+        patches, truncation = IPS.loads_with_truncation(body + b"\x00\x20\x00")
+        assert [(p.file_offset, p.patched) for p in patches] == [(0x10, b"\xaa")]
+        assert truncation == 0x2000
+        def shape(items):
+            return [(p.addr, p.file_offset, p.original, p.patched) for p in items]
+
+        plain, none = IPS.loads_with_truncation(body)
+        assert none is None and shape(plain) == shape(IPS.loads(body))
+        loaded = IPS.loads(body + b"\x00\x20\x00")  # loads() keeps its list result
+        assert isinstance(loaded, list) and shape(loaded) == shape(patches)
+
+    def test_ips32_reports_the_requested_size(self):
+        body = b"IPS32" + bytes.fromhex("00000010 0001 aa") + b"EEOF"
+        patches, truncation = IPS32.loads_with_truncation(body + b"\x01\x00\x00\x00")
+        assert len(patches) == 1 and truncation == 0x01000000
+        assert IPS32.loads_with_truncation(body)[1] is None
+        assert IPS32.loads_with_truncation(b"IPS32EEOF\x00\x00\x00\x00") == ([], 0)
+
+    def test_errors_are_unchanged(self):
+        with pytest.raises(ParseError, match="after"):
+            IPS.loads_with_truncation(b"PATCHEOF\x00")
+        with pytest.raises(TypeError):
+            IPS.loads_with_truncation("PATCHEOF")
+
+
+class TestTextInputSizeCheckedBeforeDecoding:
+    """Oversized byte input is refused by its byte length, before it is decoded."""
+
+    def test_multibyte_utf8_over_the_byte_limit_is_refused(self, monkeypatch):
+        monkeypatch.setattr(formats, "MAX_INPUT_SIZE", 12)
+        data = "\u65e5" * 5  # 5 characters, 15 bytes of UTF-8
+        assert len(data) <= 12 < len(data.encode("utf-8"))
+        with pytest.raises(ParseError, match="larger than 12 bytes"):
+            DIF.loads(data.encode("utf-8"))
+        with pytest.raises(ParseError, match="larger than 12 bytes"):
+            JSON.loads(data.encode("utf-8"))
+        with pytest.raises(ParseError, match="larger than 12 bytes"):
+            X64DBG.loads_modules(bytearray(data.encode("utf-8")))
+
+    def test_oversized_bytes_are_refused_by_byte_count(self, monkeypatch):
+        monkeypatch.setattr(formats, "MAX_INPUT_SIZE", 4)
+        for strict in (True, False):
+            with pytest.raises(ParseError, match="larger than 4 bytes"):
+                formats._text_input(memoryview(b"0123456789"), strict=strict)
+            with pytest.raises(ParseError, match="larger than 4 bytes"):
+                formats._text_input(b"\xff" * 5, strict=strict)  # invalid UTF-8 is not decoded first
+
+    def test_text_input_keeps_the_character_limit(self, monkeypatch):
+        monkeypatch.setattr(formats, "MAX_INPUT_SIZE", 4)
+        with pytest.raises(ParseError, match="larger than 4 characters"):
+            DIF.loads("x" * 5)
+        assert formats._text_input(b"abcd", strict=True) == "abcd"
