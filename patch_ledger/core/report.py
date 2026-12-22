@@ -33,7 +33,11 @@ MAX_REPORT_ROWS = 5000
 
 _PREVIEW = 16
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
-_NOT_LISTED = "... further overlapping pairs not listed"
+
+
+def _conflicts_not_listed(count: int) -> str:
+    # The caller may pass a capped conflict list, so the count is a lower bound.
+    return f"... at least {count} overlapping pairs; the first {MAX_CONFLICT_LINES} are listed"
 
 
 def _rows_not_listed(patches: Sequence[Patch]) -> str:
@@ -164,7 +168,7 @@ def render_markdown(
                 f"- #{first_no} ({_where(first)}) overlaps #{second_no} ({_where(second)})"
             )
         if len(rows) > MAX_CONFLICT_LINES:
-            lines.append(f"- {_NOT_LISTED}")
+            lines.append(f"- {_conflicts_not_listed(len(rows))}")
         lines.append("")
     return "\n".join(lines)
 
@@ -204,5 +208,5 @@ def render_text(
         for first_no, second_no, first, second in rows[:MAX_CONFLICT_LINES]:
             lines.append(f"  #{first_no} ({_where(first)}) overlaps #{second_no} ({_where(second)})")
         if len(rows) > MAX_CONFLICT_LINES:
-            lines.append(f"  {_NOT_LISTED}")
+            lines.append(f"  {_conflicts_not_listed(len(rows))}")
     return "\n".join(lines) + "\n"

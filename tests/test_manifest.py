@@ -62,7 +62,7 @@ def test_version(manifest):
     assert VERSION_RE.fullmatch(version)
     assert SERVER_VERSION_RE.fullmatch(version)
     assert len(version) <= 16 and not version.startswith("v")
-    assert version == "1.0.3" == __version__
+    assert version == "1.0.4" == __version__
 
 
 def test_types(manifest):
@@ -193,6 +193,7 @@ def test_workflows():
     ci = _read(".github/workflows/ci.yml")
     assert "fail-fast: false" in ci
     assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert "macos" not in ci.lower()  # no macOS job anywhere (matrix, include or extra job)
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
     assert "python -m coverage run -m pytest tests/" in ci and "python -m coverage report" in ci
     release = _read(".github/workflows/release.yml")

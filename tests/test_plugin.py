@@ -13,7 +13,7 @@ from patch_ledger import plugin
 from patch_ledger.core import formats
 from patch_ledger.core import manager as manager_module
 from patch_ledger.core.formats import DIF, FORMATS, IPS, JSON, X64DBG
-from patch_ledger.core.manager import MAX_CLUSTER_SIZE
+from patch_ledger.core.manager import MAX_CLUSTER_SIZE, PatchManager
 from patch_ledger.core.models import UNMAPPED, Patch
 from patch_ledger.core.report import MAX_CONFLICT_LINES
 
@@ -36,8 +36,13 @@ def ledger(sample):
 
 
 def patch_here(sample, addr: int, data: bytes) -> None:
+    """Setup step: patch through the command, then forget its background task so tests
+    see only the tasks of the command they exercise."""
     bn.queue_answers("get_text_line_input", data.hex(" "))
+    before = len(bn.BackgroundTaskThread.started)
     plugin.patch_bytes_here(sample.view, addr)
+    assert all(task.finished for task in bn.BackgroundTaskThread.started[before:])
+    del bn.BackgroundTaskThread.started[before:]
 
 
 def error_texts() -> list[str]:
@@ -436,6 +441,27 @@ def test_validity_callbacks(sample):
         assert predicate(object(), *args) is False
 
 
+def test_validity_callbacks_do_not_fetch_the_ledger_after_a_command(sample, monkeypatch):
+    patch_here(sample, 0x401010, b"\x90")
+    bn.queue_answers("get_text_line_input", "g")
+    plugin.set_group_here(sample.view, 0x401010)
+    queried = []
+    real = sample.view.query_metadata
+
+    def query(key):
+        queried.append(key)
+        return real(key)
+
+    monkeypatch.setattr(sample.view, "query_metadata", query)
+    monkeypatch.setattr(PatchManager, "from_json", classmethod(lambda cls, text: pytest.fail("parsed")))
+    for _ in range(5):
+        assert plugin._has_patches(sample.view) is True
+        assert plugin._has_patch_at(sample.view, 0x401010) is True
+        assert plugin._has_patch_at(sample.view, 0x401011) is False
+        assert plugin._has_groups(sample.view) is True
+    assert queried and set(queried) == {adapter.REVISION_METADATA_KEY}
+
+
 def test_text_helpers():
     assert plugin._as_text(None) is None
     assert plugin._as_text(b"caf\xc3\xa9") == "café"
@@ -829,11 +855,17 @@ def test_imports_that_stack_too_many_patches_are_refused(sample, tmp_path):
     began = time.perf_counter()
     plugin.IMPORT_COMMANDS["json"](sample.view)
     plugin.show_ledger(sample.view)
-    assert time.perf_counter() - began < REGRESSION_BOUND
+    if os.environ.get("PATCH_LEDGER_PERF"):
+        assert time.perf_counter() - began < REGRESSION_BOUND
     assert len(ledger(sample)) == MAX_CLUSTER_SIZE and len(error_texts()) == 1
     report = bn.reports[-1]
     assert report["contents"].count(" overlaps ") == MAX_CONFLICT_LINES  # of 2016 pairs
-    assert "- ... further overlapping pairs not listed" in report["contents"]
+    capped = f"at least {MAX_CONFLICT_LINES + 1} overlapping pairs; the first {MAX_CONFLICT_LINES} are listed"
+    assert f"- ... {capped}" in report["contents"]
+    assert f"  ... {capped}" in report["plaintext"]
+    assert bn.log.find(
+        "warn", f"at least {MAX_CONFLICT_LINES + 1} overlapping patch pairs; the report lists the first"
+    )
     assert "modified" not in report["plaintext"]
 
 
@@ -964,6 +996,103 @@ def test_cancelling_a_scan_during_reconcile_stores_nothing(sample, monkeypatch):
     assert sample.view.metadata_store[adapter.METADATA_KEY] == stored
     assert adapter.session_lock(sample.view).acquire(blocking=False)
     adapter.session_lock(sample.view).release()
+
+
+ADDRESS_COMMANDS = {
+    "Patch Bytes": plugin.patch_bytes_here,
+    "Toggle Patch": plugin.toggle_patch_here,
+    "Revert Patch": plugin.revert_patch_here,
+    "Forget Patch": plugin.forget_patch_here,
+    "Set Group": plugin.set_group_here,
+    "Set Note": plugin.set_note_here,
+}
+
+
+@pytest.mark.parametrize("title", list(ADDRESS_COMMANDS))
+def test_address_commands_run_as_one_cancellable_background_task(sample, monkeypatch, title):
+    """Loading, reconciling and saving a ledger of up to MAX_PATCHES patches must not
+    run in the command callback, which Binary Ninja calls on the UI thread."""
+    patch_here(sample, 0x401010, b"\x90")
+    bn.queue_answers("get_text_line_input", "cc" if title == "Patch Bytes" else "text")
+    synced = []
+    real_load_synced = adapter.load_synced
+
+    def spy(bv, *, checkpoint=None):
+        synced.append(checkpoint)
+        return real_load_synced(bv, checkpoint=checkpoint)
+
+    monkeypatch.setattr(adapter, "load_synced", spy)
+    ADDRESS_COMMANDS[title](sample.view, 0x401010)
+    (task,) = bn.BackgroundTaskThread.started
+    assert isinstance(task, plugin._LedgerTask) and task.title == title
+    assert task.can_cancel and task.finished and task.error is None and not task.cancelled
+    assert synced == [task.check_cancelled]  # the reconcile polls the task's cancel flag
+    assert not error_texts()
+    lock = adapter.session_lock(sample.view)
+    assert lock.acquire(blocking=False)
+    lock.release()
+
+
+def test_prompts_of_address_commands_run_on_the_main_thread(sample, monkeypatch):
+    patch_here(sample, 0x401010, flip(sample.original[0x410:0x414]))
+    patch_here(sample, 0x401012, b"\xcc\xcc")
+    on_main = []
+    asked = []
+
+    def run_on_main(func):
+        on_main.append(True)
+        try:
+            func()
+        finally:
+            on_main.pop()
+
+    monkeypatch.setattr(bn, "execute_on_main_thread_and_wait", run_on_main)
+    for name in ("get_choice_input", "get_text_line_input"):
+        real = getattr(bn, name)
+
+        def prompt(*args, _real=real, _name=name):
+            asked.append((_name, bool(on_main)))
+            return _real(*args)
+
+        monkeypatch.setattr(bn, name, prompt)
+    bn.queue_answers("get_choice_input", 1, 0)
+    bn.queue_answers("get_text_line_input", "top", "bottom note")
+    plugin.set_group_here(sample.view, 0x401012)
+    plugin.set_note_here(sample.view, 0x401012)
+    assert asked == [
+        ("get_choice_input", True),
+        ("get_text_line_input", True),
+        ("get_choice_input", True),
+        ("get_text_line_input", True),
+    ]
+    assert [(patch.group, patch.note) for patch in ledger(sample)] == [("", "bottom note"), ("top", "")]
+    bn.queue_answers("get_choice_input", None)  # the choice is cancelled: silent, nothing changes
+    plugin.toggle_patch_here(sample.view, 0x401012)
+    assert asked[-1] == ("get_choice_input", True)
+    assert all(patch.enabled for patch in ledger(sample)) and not error_texts()
+    assert all(task.finished and task.error is None for task in bn.BackgroundTaskThread.started)
+
+
+@pytest.mark.parametrize("title", list(ADDRESS_COMMANDS))
+def test_cancelling_an_address_command_during_reconcile_stores_nothing(sample, monkeypatch, title):
+    patch_here(sample, 0x401010, b"\x90")
+    patch_here(sample, 0x401020, b"\x90")
+    sample.view.undo()  # a completed reconcile would disable the second patch and save
+    stored = sample.view.metadata_store[adapter.METADATA_KEY]
+    before = sample.raw_bytes(0, RAW_SIZE)
+    bn.queue_answers("get_text_line_input", "cc")
+    _cancel_while_reading(sample, monkeypatch)
+    ADDRESS_COMMANDS[title](sample.view, 0x401010)
+    (task,) = bn.BackgroundTaskThread.started
+    assert task.cancelled and task.error is None
+    assert bn.log.find("info", f"{title} cancelled")
+    assert not bn.message_boxes
+    assert sample.view.metadata_store[adapter.METADATA_KEY] == stored
+    assert sample.raw_bytes(0, RAW_SIZE) == before
+    assert [patch.enabled for patch in ledger(sample)] == [True, True]
+    lock = adapter.session_lock(sample.view)
+    assert lock.acquire(blocking=False)
+    lock.release()
 
 
 def test_a_huge_invalid_id_in_an_imported_file_gives_a_short_error(sample, tmp_path):

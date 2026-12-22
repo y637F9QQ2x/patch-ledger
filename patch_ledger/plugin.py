@@ -313,13 +313,16 @@ def _describe(manager: PatchManager, patch: Patch) -> str:
 
 
 def _pick_patch(manager: PatchManager, addr: int, title: str) -> Patch:
+    """The patch covering ``addr``; when several do, the user is asked on the main
+    thread (this runs in a background task)."""
     hits = manager.find_at(addr)
     if not hits:
         raise LedgerError(f"no tracked patch covers {addr:#x}")
     if len(hits) == 1:
         return hits[0]
     labels = [_describe(manager, patch) for patch in hits]
-    return hits[_ask_choice("Several patches cover this address. Choose one:", title, labels)]
+    prompt = "Several patches cover this address. Choose one:"
+    return hits[_ask_on_main_thread(lambda: _ask_choice(prompt, title, labels))]
 
 
 def _require_patches(manager: PatchManager) -> None:
@@ -425,11 +428,17 @@ def show_ledger(bv: Any) -> None:
         task.check_cancelled()
         patches = list(manager)
         title = f"{TITLE}: {adapter.default_module_name(bv)}"
+        conflicts = manager.detect_conflicts(limit=MAX_CONFLICT_LINES + 1)
+        if len(conflicts) > MAX_CONFLICT_LINES:
+            adapter.get_logger(bv).log_warn(
+                f"at least {len(conflicts)} overlapping patch pairs; the report lists the "
+                f"first {MAX_CONFLICT_LINES}"
+            )
         options: dict[str, Any] = {
             "title": title,
             "drifted": set(sync.drifted),
             "unreadable": set(sync.unreadable),
-            "conflicts": manager.detect_conflicts(limit=MAX_CONFLICT_LINES + 1),
+            "conflicts": conflicts,
         }
         markdown = render_markdown(patches, **options)
         text = render_text(patches, **options)
@@ -536,8 +545,9 @@ def patch_bytes_here(bv: Any, addr: int) -> None:
         f"Bytes to write at {addr:#x} (hex, for example 90 90 or EB05):", "Patch Ledger: Patch Bytes"
     )
     data = parse_hex_bytes(text)
-    with _exclusive(bv):
-        manager, _ = _synced(bv)
+
+    def work(task: _LedgerTask) -> None:
+        manager, _ = _synced(bv, task.check_cancelled)
         original = bytes(bv.read(addr, len(data)) or b"")
         if len(original) != len(data):
             raise LedgerError(f"{_plural(len(data), 'byte')} at {addr:#x} cannot be read")
@@ -545,64 +555,86 @@ def patch_bytes_here(bv: Any, addr: int) -> None:
             raise LedgerError(f"the bytes at {addr:#x} already have these values")
         pieces = resolve_from_va([Patch(addr, UNMAPPED, original, data)], adapter.segments_of(bv))
         manager.check_cluster_size(pieces)
+        task.check_cancelled()
         adapter.commit(bv, manager, manager.add_many(pieces))
-    adapter.get_logger(bv).log_info(f"patched {_plural(len(data), 'byte')} at {addr:#x}")
+        adapter.get_logger(bv).log_info(f"patched {_plural(len(data), 'byte')} at {addr:#x}")
+
+    _in_background(bv, "Patch Bytes", work)
 
 
 @_command("Toggle Patch")
 def toggle_patch_here(bv: Any, addr: int) -> None:
-    with _exclusive(bv):
-        manager, _ = _synced(bv)
+    def work(task: _LedgerTask) -> None:
+        manager, _ = _synced(bv, task.check_cancelled)
         patch = _pick_patch(manager, addr, "Patch Ledger: Toggle Patch")
+        task.check_cancelled()
         adapter.commit(bv, manager, manager.toggle(patch.patch_id))
-    state = "enabled" if patch.enabled else "disabled"
-    adapter.get_logger(bv).log_info(f"{state} the patch at {_where(patch)}")
+        state = "enabled" if patch.enabled else "disabled"
+        adapter.get_logger(bv).log_info(f"{state} the patch at {_where(patch)}")
+
+    _in_background(bv, "Toggle Patch", work)
 
 
 @_command("Revert Patch")
 def revert_patch_here(bv: Any, addr: int) -> None:
-    with _exclusive(bv):
-        manager, _ = _synced(bv)
+    def work(task: _LedgerTask) -> None:
+        manager, _ = _synced(bv, task.check_cancelled)
         patch = _pick_patch(manager, addr, "Patch Ledger: Revert Patch")
+        task.check_cancelled()
         adapter.commit(bv, manager, manager.revert(patch.patch_id))
-    adapter.get_logger(bv).log_info(f"reverted the patch at {_where(patch)}")
+        adapter.get_logger(bv).log_info(f"reverted the patch at {_where(patch)}")
+
+    _in_background(bv, "Revert Patch", work)
 
 
 @_command("Forget Patch")
 def forget_patch_here(bv: Any, addr: int) -> None:
-    with _exclusive(bv):
-        manager, _ = _synced(bv)
+    def work(task: _LedgerTask) -> None:
+        manager, _ = _synced(bv, task.check_cancelled)
         patch = _pick_patch(manager, addr, "Patch Ledger: Forget Patch")
+        task.check_cancelled()
         manager.remove(patch.patch_id)
         adapter.save_ledger(bv, manager)
-    adapter.get_logger(bv).log_info(f"stopped tracking the patch at {_where(patch)}")
+        adapter.get_logger(bv).log_info(f"stopped tracking the patch at {_where(patch)}")
+
+    _in_background(bv, "Forget Patch", work)
 
 
 @_command("Set Group")
 def set_group_here(bv: Any, addr: int) -> None:
-    with _exclusive(bv):
-        manager, _ = _synced(bv)
+    def work(task: _LedgerTask) -> None:
+        manager, _ = _synced(bv, task.check_cancelled)
         patch = _pick_patch(manager, addr, "Patch Ledger: Set Group")
-        group = _ask_text(
-            "Group name (leave empty to remove the patch from its group):", "Patch Ledger: Set Group"
+        group = _ask_on_main_thread(
+            lambda: _ask_text(
+                "Group name (leave empty to remove the patch from its group):", "Patch Ledger: Set Group"
+            )
         ).strip()
         if len(group) > MAX_GROUP_LENGTH:
             raise LedgerError(f"group names are limited to {MAX_GROUP_LENGTH} characters")
+        task.check_cancelled()
         manager.set_group(patch.patch_id, group)
         adapter.save_ledger(bv, manager)
+
+    _in_background(bv, "Set Group", work)
 
 
 @_command("Set Note")
 def set_note_here(bv: Any, addr: int) -> None:
-    with _exclusive(bv):
-        manager, _ = _synced(bv)
+    def work(task: _LedgerTask) -> None:
+        manager, _ = _synced(bv, task.check_cancelled)
         patch = _pick_patch(manager, addr, "Patch Ledger: Set Note")
-        note = _ask_text("Note for this patch (leave empty to clear it):", "Patch Ledger: Set Note")
+        note = _ask_on_main_thread(
+            lambda: _ask_text("Note for this patch (leave empty to clear it):", "Patch Ledger: Set Note")
+        )
         note = note.strip()
         if len(note) > MAX_NOTE_LENGTH:
             raise LedgerError(f"notes are limited to {MAX_NOTE_LENGTH} characters")
+        task.check_cancelled()
         manager.set_note(patch.patch_id, note)
         adapter.save_ledger(bv, manager)
+
+    _in_background(bv, "Set Note", work)
 
 
 @_command("Toggle Group")
@@ -793,20 +825,20 @@ IMPORT_COMMANDS = {fmt.name: _import_command(fmt) for fmt in _FORMATS}
 
 @_guard
 def _has_patches(bv: Any) -> bool:
-    manager = adapter.peek_ledger(bv)
-    return manager is not None and len(manager) > 0
+    summary = adapter.peek_summary(bv)
+    return summary is not None and summary.count > 0
 
 
 @_guard
 def _has_patch_at(bv: Any, addr: int) -> bool:
-    manager = adapter.peek_ledger(bv)
-    return manager is not None and bool(manager.find_at(addr))
+    summary = adapter.peek_summary(bv)
+    return summary is not None and summary.covers(addr)
 
 
 @_guard
 def _has_groups(bv: Any) -> bool:
-    manager = adapter.peek_ledger(bv)
-    return manager is not None and bool(manager.groups)
+    summary = adapter.peek_summary(bv)
+    return summary is not None and summary.has_groups
 
 
 # -------------------------------------------------------------- registration

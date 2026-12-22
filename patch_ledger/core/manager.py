@@ -26,6 +26,7 @@ from .models import UNMAPPED, Patch, Segment, WriteOp, new_patch_id
 
 __all__ = [
     "MAX_CLUSTER_SIZE",
+    "AddressIndex",
     "CoverageIndex",
     "PatchManager",
     "ReconcileResult",
@@ -235,6 +236,33 @@ def detect_conflicts(
                     return [(items[first], items[second]) for first, second in sorted(pairs)]
             heapq.heappush(active, (end, index))
     return [(items[first], items[second]) for first, second in sorted(pairs)]
+
+
+class AddressIndex:
+    """Virtual-address ranges of a set of patches, sorted for point queries.
+
+    :meth:`covers` gives ``bool(PatchManager.find_at(addr))`` in logarithmic time
+    instead of looking at every patch.
+    """
+
+    def __init__(self, patches: Iterable[Patch] = ()) -> None:
+        ranges = sorted(
+            (patch.addr, patch.addr + patch.size)
+            for patch in patches
+            if patch.addr != UNMAPPED and patch.size > 0
+        )
+        self._starts = [start for start, _ in ranges]
+        self._reach: list[int] = []  # highest end among the ranges up to each index
+        for _, end in ranges:
+            self._reach.append(max(end, self._reach[-1]) if self._reach else end)
+
+    def __len__(self) -> int:
+        return len(self._starts)
+
+    def covers(self, addr: int) -> bool:
+        """True when a patch of the set covers virtual address ``addr``."""
+        index = bisect.bisect_right(self._starts, addr)
+        return index > 0 and self._reach[index - 1] > addr
 
 
 class CoverageIndex:

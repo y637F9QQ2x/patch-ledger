@@ -214,3 +214,86 @@ def test_the_fake_api_is_the_one_under_test():
 
     assert getattr(binaryninja, "FAKE", False)
     assert os.path.abspath(binaryninja.__file__).startswith(os.path.join(ROOT, "tests", "fake_binaryninja"))
+
+
+_CLOCKS = {"monotonic", "perf_counter", "process_time", "time", "monotonic_ns", "perf_counter_ns", "process_time_ns"}
+_PERF_ENV = "PATCH_LEDGER_PERF"
+
+
+def _walk_eager(node: ast.AST):
+    """``ast.walk`` without the bodies of lambdas (a callback that reads the clock,
+    such as a checkpoint recording poll times, does not make its caller's result a
+    clock reading)."""
+    yield node
+    for child in ast.iter_child_nodes(node):
+        if not isinstance(child, ast.Lambda):
+            yield from _walk_eager(child)
+
+
+def _reads_clock(node: ast.AST, timed: set[str]) -> bool:
+    for child in _walk_eager(node):
+        if (
+            isinstance(child, ast.Call)
+            and isinstance(child.func, ast.Attribute)
+            and isinstance(child.func.value, ast.Name)
+            and child.func.value.id == "time"
+            and child.func.attr in _CLOCKS
+        ):
+            return True
+        if isinstance(child, ast.Name) and child.id in timed:
+            return True
+    return False
+
+
+def _ungated_timing_asserts(tree: ast.Module) -> list[int]:
+    """Lines of asserts that compare a clock reading (directly, or through a name
+    assigned from one) outside an ``if`` or ``skipif`` that mentions PATCH_LEDGER_PERF."""
+    found: list[int] = []
+
+    def visit(node: ast.AST, gated: bool, timed: set[str]) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            gated = gated or any(_PERF_ENV in ast.unparse(item) for item in node.decorator_list)
+            timed = set()
+        if isinstance(node, ast.If) and _PERF_ENV in ast.unparse(node.test):
+            for child in node.body:
+                visit(child, True, timed)
+            for child in node.orelse:
+                visit(child, gated, timed)
+            return
+        if isinstance(node, ast.Assign) and _reads_clock(node.value, timed):
+            timed.update(target.id for target in node.targets if isinstance(target, ast.Name))
+        if isinstance(node, ast.Assert) and not gated:
+            comparisons = [child for child in ast.walk(node.test) if isinstance(child, ast.Compare)]
+            if any(_reads_clock(comparison, timed) for comparison in comparisons):
+                found.append(node.lineno)
+        for child in ast.iter_child_nodes(node):
+            visit(child, gated, timed)
+
+    visit(tree, False, set())
+    return found
+
+
+def test_the_timing_rule_checker_recognises_gated_and_ungated_asserts():
+    source = (
+        "import os, time\n"
+        "def test_a():\n"
+        "    began = time.perf_counter()\n"
+        "    assert time.perf_counter() - began < 30\n"
+        "def test_b():\n"
+        "    began = time.process_time()\n"
+        "    elapsed = time.process_time() - began\n"
+        "    assert elapsed < 30\n"
+        "def test_c():\n"
+        "    began = time.monotonic()\n"
+        f"    if os.environ.get('{_PERF_ENV}'):\n"
+        "        assert time.monotonic() - began < 30\n"
+        "    assert began == began or True\n"
+    )
+    assert _ungated_timing_asserts(ast.parse(source)) == [4, 8, 13]
+
+
+@pytest.mark.parametrize("path", TEST_FILES, ids=_rel)
+def test_no_elapsed_time_assertion_runs_by_default(path):
+    """Shared CI runners are several times slower than a dev box, so every clock
+    comparison in a test must be opt-in through PATCH_LEDGER_PERF."""
+    assert _ungated_timing_asserts(_tree(path)) == [], f"{_rel(path)}: gate these asserts behind {_PERF_ENV}"

@@ -145,14 +145,24 @@ class TestConflictLimit:
         lines = render_markdown(patches, title="t", conflicts=conflicts).splitlines()
         rows = [line for line in lines if line.startswith("- #")]
         assert len(rows) == MAX_CONFLICT_LINES == 1000
-        assert lines.count("- ... further overlapping pairs not listed") == 1
+        assert lines.count("- ... at least 2016 overlapping pairs; the first 1000 are listed") == 1
         assert rows[0] == "- #1 (0x1000) overlaps #2 (0x1000)"
 
     def test_text_lists_at_most_the_limit(self):
         patches = self._stacked(64)
         lines = render_text(patches, title="t", conflicts=detect_conflicts(patches)).splitlines()
         assert sum(1 for line in lines if " overlaps " in line) == MAX_CONFLICT_LINES
-        assert lines[-1] == "  ... further overlapping pairs not listed"
+        assert lines[-1] == "  ... at least 2016 overlapping pairs; the first 1000 are listed"
+
+    def test_a_capped_conflict_list_reports_at_least_its_length(self):
+        """Show Ledger asks for MAX_CONFLICT_LINES + 1 pairs; the summary line must
+        still give a count (as a lower bound), not just say that pairs are missing."""
+        patches = self._stacked(64)
+        capped = detect_conflicts(patches, limit=MAX_CONFLICT_LINES + 1)
+        assert len(capped) == MAX_CONFLICT_LINES + 1
+        expected = "... at least 1001 overlapping pairs; the first 1000 are listed"
+        assert f"- {expected}" in render_markdown(patches, title="t", conflicts=capped).splitlines()
+        assert render_text(patches, title="t", conflicts=capped).splitlines()[-1] == f"  {expected}"
 
     def test_exactly_the_limit_needs_no_summary_line(self):
         patches = self._stacked(64)

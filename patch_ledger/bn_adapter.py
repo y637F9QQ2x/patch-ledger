@@ -28,17 +28,19 @@ from .core.formats import (
     IPSFormat,
     PatchFormat,
 )
-from .core.manager import CoverageIndex, PatchManager, ReconcileResult, layer_key
+from .core.manager import AddressIndex, CoverageIndex, PatchManager, ReconcileResult, layer_key
 from .core.models import UNMAPPED, Patch, Segment, WriteOp, new_patch_id
 
 __all__ = [
     "CORRUPT_METADATA_KEY",
     "LOGGER_NAME",
     "METADATA_KEY",
+    "REVISION_METADATA_KEY",
     "AdapterError",
     "Cancelled",
     "ExportSummary",
     "ImportSummary",
+    "LedgerSummary",
     "ScanCancelled",
     "apply_ops",
     "commit",
@@ -53,6 +55,7 @@ __all__ = [
     "load_synced",
     "original_file_path",
     "peek_ledger",
+    "peek_summary",
     "read_location",
     "read_patch",
     "read_patch_file",
@@ -66,16 +69,23 @@ __all__ = [
 
 METADATA_KEY = "patch_ledger.state"
 CORRUPT_METADATA_KEY = "patch_ledger.state.corrupt"
+REVISION_METADATA_KEY = "patch_ledger.state.revision"
+"""A short random token that :func:`save_ledger` stores after each ledger, so
+``is_valid`` callbacks can tell an unchanged ledger without fetching its text."""
 LOGGER_NAME = "Patch Ledger"
 SCAN_CHUNK = 1024 * 1024
 _MAX_REASON = 1000
 """Most characters of an error text that a stored-ledger log line repeats."""
 
 _PEEK_CACHE: collections.OrderedDict[
-    tuple[int, str], tuple[str, tuple[Segment, ...], PatchManager | None]
+    tuple[int, str],
+    tuple[tuple[str, str], tuple[Segment, ...], PatchManager | None, LedgerSummary | None],
 ] = collections.OrderedDict()
-"""Least recently used ledgers parsed for ``is_valid`` callbacks (oldest first);
-None marks a stored ledger that could not be parsed."""
+"""Least recently used ledgers parsed for ``is_valid`` callbacks (oldest first), keyed
+by session and view type.  Each entry holds the stamp it is valid for (``("revision",
+token)``, or ``("text", stored ledger)`` for a ledger stored without a revision), the
+segments it was mapped for, the manager and its summary; None marks a stored ledger
+that could not be parsed."""
 _PEEK_CACHE_LIMIT = 8
 _PEEK_LOCK = threading.Lock()
 _SESSION_LOCKS: dict[int, threading.Lock] = {}
@@ -326,28 +336,82 @@ def load_ledger(bv: Any) -> PatchManager:
         return PatchManager()
 
 
-def peek_ledger(bv: Any) -> PatchManager | None:
-    """Read-only, cached ledger for ``is_valid`` callbacks; never writes metadata.
+@dataclass(frozen=True)
+class LedgerSummary:
+    """What the ``is_valid`` callbacks need to know about a stored ledger."""
 
-    Addresses are re-derived for the view's current segments (see
-    :meth:`PatchManager.remap`).  The returned manager is shared: callers must not
-    modify it.  The cache keeps the :data:`_PEEK_CACHE_LIMIT` most recently used
-    ledgers; a stored ledger that cannot be parsed is remembered as well (as None),
-    so it is not parsed again for every check until the stored text changes.
-    """
+    count: int
+    has_groups: bool
+    addresses: AddressIndex
+
+    @classmethod
+    def of(cls, manager: PatchManager) -> LedgerSummary:
+        patches = list(manager)
+        return cls(len(patches), any(patch.group for patch in patches), AddressIndex(patches))
+
+    def covers(self, addr: int) -> bool:
+        """True when a tracked patch covers virtual address ``addr``."""
+        return self.addresses.covers(addr)
+
+
+def _peek_key(bv: Any) -> tuple[int, str]:
+    return (_session_id(bv), str(getattr(bv, "view_type", "")))
+
+
+def _stored_revision(bv: Any) -> str | None:
+    try:
+        value = bv.query_metadata(REVISION_METADATA_KEY)
+    except Exception:
+        return None
+    return value if isinstance(value, str) and value else None
+
+
+def _remember(
+    key: tuple[int, str],
+    stamp: tuple[str, str],
+    segments: tuple[Segment, ...],
+    manager: PatchManager | None,
+) -> LedgerSummary | None:
+    summary = None if manager is None else LedgerSummary.of(manager)
+    with _PEEK_LOCK:
+        _PEEK_CACHE[key] = (stamp, segments, manager, summary)
+        _PEEK_CACHE.move_to_end(key)
+        while len(_PEEK_CACHE) > _PEEK_CACHE_LIMIT:
+            _PEEK_CACHE.popitem(last=False)
+    return summary
+
+
+def _cached(
+    key: tuple[int, str], stamp: tuple[str, str], segments: tuple[Segment, ...]
+) -> tuple[PatchManager | None, LedgerSummary | None] | None:
+    with _PEEK_LOCK:
+        cached = _PEEK_CACHE.get(key)
+        if cached is None or cached[0] != stamp or cached[1] != segments:
+            return None
+        _PEEK_CACHE.move_to_end(key)
+        return cached[2], cached[3]
+
+
+def _peek(bv: Any) -> tuple[PatchManager | None, LedgerSummary | None]:
+    segments = tuple(segments_of(bv))
+    key = _peek_key(bv)
+    revision = _stored_revision(bv)
+    if revision is not None:
+        # The common case: only the short revision token is fetched, not the ledger.
+        hit = _cached(key, ("revision", revision), segments)
+        if hit is not None:
+            return hit
     try:
         stored = bv.query_metadata(METADATA_KEY)
     except Exception:
-        return None
+        return None, None
     if not isinstance(stored, str):
-        return None
-    segments = tuple(segments_of(bv))
-    key = (_session_id(bv), str(getattr(bv, "view_type", "")))
-    with _PEEK_LOCK:
-        cached = _PEEK_CACHE.get(key)
-        if cached is not None and cached[0] == stored and cached[1] == segments:
-            _PEEK_CACHE.move_to_end(key)
-            return cached[2]
+        return None, None
+    stamp = ("revision", revision) if revision is not None else ("text", stored)
+    if revision is None:
+        hit = _cached(key, stamp, segments)
+        if hit is not None:
+            return hit
     manager: PatchManager | None
     try:
         manager = PatchManager.from_json(stored)
@@ -355,19 +419,56 @@ def peek_ledger(bv: Any) -> PatchManager | None:
         manager = None
     if manager is not None and segments:
         manager.remap(segments)
-    with _PEEK_LOCK:
-        _PEEK_CACHE[key] = (stored, segments, manager)
-        _PEEK_CACHE.move_to_end(key)
-        while len(_PEEK_CACHE) > _PEEK_CACHE_LIMIT:
-            _PEEK_CACHE.popitem(last=False)
-    return manager
+    return manager, _remember(key, stamp, segments, manager)
+
+
+def peek_ledger(bv: Any) -> PatchManager | None:
+    """Read-only, cached ledger for ``is_valid`` callbacks; never writes metadata.
+
+    Addresses are re-derived for the view's current segments (see
+    :meth:`PatchManager.remap`).  The returned manager is shared: callers must not
+    modify it.  The cache keeps the :data:`_PEEK_CACHE_LIMIT` most recently used
+    ledgers; a stored ledger that cannot be parsed is remembered as well (as None),
+    so it is not parsed again for every check until the stored ledger changes.
+
+    A ledger stored by :func:`save_ledger` carries a revision token
+    (:data:`REVISION_METADATA_KEY`): while the token and the segments are unchanged
+    the cached manager is returned without fetching the ledger text at all.  A ledger
+    stored without a token (by an older release, or written directly) is compared by
+    its full text instead.
+    """
+    return _peek(bv)[0]
+
+
+def peek_summary(bv: Any) -> LedgerSummary | None:
+    """Cached :class:`LedgerSummary` of the stored ledger (see :func:`peek_ledger`);
+    None when there is no readable ledger."""
+    return _peek(bv)[1]
 
 
 def save_ledger(bv: Any, manager: PatchManager) -> None:
     """Store the ledger; raises :class:`LedgerError` (storing nothing) when it holds
-    more than a later load would accept."""
+    more than a later load would accept.
+
+    A fresh revision token is stored after the ledger, and the ``is_valid`` cache is
+    filled with a copy of ``manager`` (this runs in background tasks), so the next
+    menu check neither fetches nor parses the ledger.
+    """
     manager.check_capacity()
+    key = _peek_key(bv)
+    with _PEEK_LOCK:
+        _PEEK_CACHE.pop(key, None)  # until the new revision is stored
     bv.store_metadata(METADATA_KEY, manager.to_json())
+    revision = new_patch_id()
+    bv.store_metadata(REVISION_METADATA_KEY, revision)
+    try:
+        segments = tuple(segments_of(bv))
+        snapshot = manager.copy()
+        if segments:
+            snapshot.remap(segments)
+    except Exception:  # only a cache fill: the next check parses the stored ledger
+        return
+    _remember(key, ("revision", revision), segments, snapshot)
 
 
 def reconcile(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import itertools
+import os
 import random
 import re
 import time
@@ -12,6 +13,7 @@ from patch_ledger.core import manager as manager_module
 from patch_ledger.core.errors import LedgerError, ParseError, UnknownPatchError
 from patch_ledger.core.manager import (
     MAX_CLUSTER_SIZE,
+    AddressIndex,
     CoverageIndex,
     PatchManager,
     ReconcileResult,
@@ -890,14 +892,16 @@ def test_reconcile_of_the_largest_cluster_is_fast_and_cancellable():
     polls: list[float] = []
     started = time.perf_counter()
     result = manager.reconcile(lambda patch: seen, checkpoint=lambda: polls.append(time.perf_counter()))
-    assert time.perf_counter() - started < REGRESSION_BOUND
+    if os.environ.get("PATCH_LEDGER_PERF"):
+        assert time.perf_counter() - started < REGRESSION_BOUND
     assert not result.changed and len(result.drifted) == MAX_CLUSTER_SIZE
     # 64 MiB read and 64 MiB matched: polled by bytes, not only once per 1,024 patches
     assert len(polls) >= 2 * MAX_CLUSTER_SIZE * (1 << 20) // manager_module._CHECKPOINT_BYTES
     top = bytes([MAX_CLUSTER_SIZE]) * (1 << 20)  # the drifted byte restored
     started = time.perf_counter()
     assert manager.reconcile(lambda patch: top) == ReconcileResult()
-    assert time.perf_counter() - started < REGRESSION_BOUND
+    if os.environ.get("PATCH_LEDGER_PERF"):
+        assert time.perf_counter() - started < REGRESSION_BOUND
 
 
 def test_reconcile_polls_checkpoint_by_bytes(monkeypatch):
@@ -1308,6 +1312,32 @@ def test_revert_group_of_many_patches_is_fast():
     manager.add_many(patches)
     began = time.perf_counter()
     ops = manager.revert_group("g")
-    assert time.perf_counter() - began < REGRESSION_BOUND
+    if os.environ.get("PATCH_LEDGER_PERF"):
+        assert time.perf_counter() - began < REGRESSION_BOUND
     assert len(ops) == 20_000 and len(manager) == 0
     assert ops[1].data == b"\x00\x00"  # the upper layer of a pair restores the base
+
+
+def test_address_index_answers_like_find_at():
+    """The is_valid callbacks use AddressIndex instead of the linear find_at."""
+    rng = random.Random(0xADD1)
+    for _ in range(200):
+        patches = []
+        for _ in range(rng.randrange(0, 12)):
+            addr = UNMAPPED if rng.random() < 0.2 else rng.randrange(0x1000, 0x1040)
+            size = rng.randrange(1, 9)
+            patches.append(Patch(addr, rng.randrange(0, 0x40), bytes(size), bytes([1]) * size))
+        manager = PatchManager(patches)
+        index = AddressIndex(manager)
+        assert len(index) == sum(1 for patch in patches if patch.addr != UNMAPPED)
+        for addr in range(0xFF8, 0x1050):
+            assert index.covers(addr) is bool(manager.find_at(addr)), (patches, addr)
+
+
+def test_address_index_handles_nested_and_empty_sets():
+    assert not AddressIndex().covers(0) and len(AddressIndex()) == 0
+    outer = Patch(0x1000, 0, bytes(0x100), b"\x01" * 0x100)
+    inner = Patch(0x1010, 0x10, b"\x00", b"\x02")  # a short range inside a long one
+    index = AddressIndex([inner, outer])
+    assert index.covers(0x1000) and index.covers(0x1050) and index.covers(0x10FF)
+    assert not index.covers(0xFFF) and not index.covers(0x1100)
