@@ -111,6 +111,7 @@ FUNCTIONS: list[tuple[str, str, Any]] = [
     ("binaryview", "BinaryView.read", fake.FakeBinaryView.read),
     ("binaryview", "BinaryView.write", fake.FakeBinaryView.write),
     ("binaryview", "BinaryView.store_metadata", fake.FakeBinaryView.store_metadata),
+    ("binaryview", "BinaryView.show_markdown_report", fake.FakeBinaryView.show_markdown_report),
     ("binaryview", "BinaryView.query_metadata", fake.FakeBinaryView.query_metadata),
     ("binaryview", "BinaryView.undoable_transaction", fake.FakeBinaryView.undoable_transaction),
     ("binaryview", "BinaryView.begin_undo_actions", fake.FakeBinaryView.begin_undo_actions),

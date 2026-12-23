@@ -399,7 +399,9 @@ def show_message_box(
 
 
 def show_markdown_report(title: str, contents: str, plaintext: str = "") -> None:
-    reports.append({"kind": "markdown", "title": title, "contents": contents, "plaintext": plaintext})
+    reports.append(
+        {"kind": "markdown", "title": title, "contents": contents, "plaintext": plaintext, "view": None}
+    )
 
 
 def show_plain_text_report(title: str, contents: str) -> None:
@@ -689,6 +691,13 @@ class FakeBinaryView:
 
     def is_valid_offset(self, addr: int) -> bool:
         return addr >= 0 and len(self.read(addr, 1)) == 1
+
+    def show_markdown_report(self, title: str, contents: str, plaintext: str = "") -> None:
+        # Records the view so tests can tell a view-bound report (whose links
+        # navigate) from the module-level one (view None).
+        reports.append(
+            {"kind": "markdown", "title": title, "contents": contents, "plaintext": plaintext, "view": self}
+        )
 
     def store_metadata(self, key: str, md: Any, flags: Any = None, isAuto: Any = None) -> None:
         if not isinstance(key, str):

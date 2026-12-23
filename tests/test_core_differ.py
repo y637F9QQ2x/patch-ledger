@@ -269,7 +269,8 @@ class TestMergedNoteLimit:
         (merged,) = coalesce(patches)
         joined = "; ".join(notes)
         assert len(merged.note) == MAX_NOTE_LENGTH
-        assert merged.note.endswith(f" ... (cut: {len(joined)} characters from 3 notes)")
+        assert merged.note.endswith(f" ... (shortened from {len(joined)} characters in 3 notes)")
+        assert "cut:" not in merged.note  # the number is the original length, not the removed count
         assert joined.startswith(merged.note[: MAX_NOTE_LENGTH - 64])
 
     def test_merged_notes_that_fit_are_joined_unchanged(self):

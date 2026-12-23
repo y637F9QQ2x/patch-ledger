@@ -237,6 +237,16 @@ def test_show_ledger_reconciles_after_an_undo(sample):
     assert [patch.enabled for patch in ledger(sample)] == [True, False]
 
 
+def test_show_ledger_opens_a_view_bound_report_so_go_links_navigate(sample):
+    patch_here(sample, 0x401010, b"\x90")
+    plugin.show_ledger(sample.view)
+    (report,) = bn.reports
+    # Only BinaryView.show_markdown_report resolves binaryninja://?expr= links in
+    # the view; the module-level function has no view to navigate in.
+    assert report["view"] is sample.view
+    assert "binaryninja://?expr=" in report["contents"]
+
+
 def test_undo_of_enable_all_on_a_re_patched_byte_is_recognised(sample):
     original = sample.original[0x410:0x411]
     patch_here(sample, 0x401010, b"\x90")

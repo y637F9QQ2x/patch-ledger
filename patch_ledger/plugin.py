@@ -442,7 +442,9 @@ def show_ledger(bv: Any) -> None:
         }
         markdown = render_markdown(patches, links=True, **options)
         text = render_text(patches, **options)
-        _on_main_thread(lambda: bn.show_markdown_report(title, markdown, text))
+        # The view-bound report resolves the binaryninja://?expr= links against bv;
+        # the module-level show_markdown_report has no view to navigate in.
+        _on_main_thread(lambda: bv.show_markdown_report(title, markdown, text))
 
     _in_background(bv, "Show Ledger", work)
 

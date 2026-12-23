@@ -198,7 +198,7 @@ def _join_notes(notes: Sequence[str]) -> str:
     joined = "; ".join(notes)
     if len(joined) <= MAX_NOTE_LENGTH:
         return joined
-    marker = f" ... (cut: {len(joined)} characters from {len(notes)} notes)"
+    marker = f" ... (shortened from {len(joined)} characters in {len(notes)} notes)"
     return joined[: MAX_NOTE_LENGTH - len(marker)] + marker
 
 
