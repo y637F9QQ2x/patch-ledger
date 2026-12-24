@@ -59,8 +59,8 @@ Imported patches get their missing location from the view's segments and their m
 original bytes from the view. Patches already in the ledger are skipped. DIF, x64dbg
 and JSON patches carry original bytes; such a patch is skipped when the view holds
 neither those original bytes nor the patched bytes (bytes covered by patches already
-in the ledger are not compared). The setting `patch_ledger.verifyOriginalOnImport`
-turns this check off. An import is one undo step.
+in the ledger are not compared). Turning off `patch_ledger.verifyOriginalOnImport`
+disables this check. An import is one undo step.
 
 ## Usage
 
