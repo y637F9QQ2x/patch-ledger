@@ -14,7 +14,7 @@ repository into the Binary Ninja user plugins folder.
 
 ## Features
 
-**Recording patches**
+### Recording patches
 
 - *Patch Bytes Here...* writes hex bytes at the selected address and records them.
   Accepted input: `90 90`, `EB05`, `0x90,0x90`, `\x90\x90`. A patch that crosses a
@@ -23,9 +23,8 @@ repository into the Binary Ninja user plugins folder.
   file on disk (it asks for the file if it cannot be found, and in the UI asks before
   using the path stored in the database) and records every difference that the ledger
   does not already explain. *Scan Against File...* compares with a file you choose.
-  Scanning runs as a cancellable background task.
 
-**Applying and undoing**
+### Applying and undoing
 
 - Toggle one patch, every patch of a group, or enable/disable all patches. A disabled
   patch shows its original bytes.
@@ -38,7 +37,7 @@ repository into the Binary Ninja user plugins folder.
   commands runs. If the view's segments change (for example after rebasing), patch
   addresses are re-derived from the recorded file offsets in the same way.
 
-**Organising**
+### Organising
 
 - Groups and notes per patch (*Set Group for Patch Here...*, *Set Note for Patch Here...*).
 - *Show Ledger* opens a report with each patch's state, address, file offset, size,
@@ -46,11 +45,11 @@ repository into the Binary Ninja user plugins folder.
   they were recorded are marked `modified`, and overlapping patches are listed as
   conflicts. The last column links to each patch's address; click it to navigate there.
 
-**Import and export**
+### Import and export
 
 | Format | Locations used | Notes |
 |---|---|---|
-| IPS | file offsets | `PATCH` ... `EOF`. Offsets up to `0xFFFFFF`, records split at `0xFFFF` bytes, runs of 16+ identical bytes written as RLE records (can be turned off). A record never starts at `0x454F46` (it would read as `EOF`). A 3-byte truncation value after `EOF` is accepted on import and ignored; the import message and the log say so. |
+| IPS | file offsets | `PATCH` ... `EOF`. Offsets up to `0xFFFFFF`, records split at `0xFFFF` bytes, runs of 16+ identical bytes written as RLE records (turned off with `patch_ledger.ipsUseRle`). A record never starts at `0x454F46` (it would read as `EOF`). A 3-byte truncation value after `EOF` is accepted on import and ignored; the import message and the log say so. |
 | IPS32 | file offsets | `IPS32` ... `EEOF`, 4-byte offsets; same rules, avoiding offset `0x45454F46`. |
 | IDA DIF | file offsets | Header line, blank line, file name, then one `OFFSET: OLD NEW` line per changed byte. |
 | x64dbg 1337 | virtual addresses | `>module` lines followed by `RVA:OLD->NEW` per changed byte, RVAs relative to the image base. On import a file with one module is used as is; with several modules the one named like the open file is used, otherwise you are asked to choose. |
@@ -60,8 +59,8 @@ Imported patches get their missing location from the view's segments and their m
 original bytes from the view. Patches already in the ledger are skipped. DIF, x64dbg
 and JSON patches carry original bytes; such a patch is skipped when the view holds
 neither those original bytes nor the patched bytes (bytes covered by patches already
-in the ledger are not compared). This check can be turned off. An import is one undo
-step.
+in the ledger are not compared). The setting `patch_ledger.verifyOriginalOnImport`
+turns this check off. An import is one undo step.
 
 ## Usage
 
@@ -74,12 +73,16 @@ Global commands:
 - Plugins > Patch Ledger > Enable All Patches
 - Plugins > Patch Ledger > Disable All Patches
 - Plugins > Patch Ledger > Revert All Patches...
-- Plugins > Patch Ledger > Export > IPS..., Plugins > Patch Ledger > Export > IPS32...,
-  Plugins > Patch Ledger > Export > IDA DIF..., Plugins > Patch Ledger > Export > x64dbg 1337...,
-  Plugins > Patch Ledger > Export > JSON...
-- Plugins > Patch Ledger > Import > IPS..., Plugins > Patch Ledger > Import > IPS32...,
-  Plugins > Patch Ledger > Import > IDA DIF..., Plugins > Patch Ledger > Import > x64dbg 1337...,
-  Plugins > Patch Ledger > Import > JSON...
+- Plugins > Patch Ledger > Export > IPS...
+- Plugins > Patch Ledger > Export > IPS32...
+- Plugins > Patch Ledger > Export > IDA DIF...
+- Plugins > Patch Ledger > Export > x64dbg 1337...
+- Plugins > Patch Ledger > Export > JSON...
+- Plugins > Patch Ledger > Import > IPS...
+- Plugins > Patch Ledger > Import > IPS32...
+- Plugins > Patch Ledger > Import > IDA DIF...
+- Plugins > Patch Ledger > Import > x64dbg 1337...
+- Plugins > Patch Ledger > Import > JSON...
 
 Address commands (also in the right-click menu of an address):
 
@@ -91,8 +94,9 @@ Address commands (also in the right-click menu of an address):
 - Plugins > Patch Ledger > Set Note for Patch Here...
 
 When several patches cover the selected address you are asked which one to use.
-Show Ledger, the scans, the imports and exports, Toggle Group, Enable All, Disable All
-and Revert All run as cancellable background tasks; a cancelled import changes nothing.
+Show Ledger, the scans, the imports and exports, Toggle Group..., Enable All Patches,
+Disable All Patches and Revert All Patches... run as cancellable background tasks; a
+cancelled import changes nothing.
 
 ## Settings
 
@@ -119,10 +123,10 @@ one layer therefore leaves the other layers intact.
   comes directly from that file (views extracted from containers are not supported).
 - The ledger belongs to the view the commands are run on (for example the PE view, not
   the Raw view).
-- IPS cannot address offsets above 16 MiB (use IPS32). IPS, IPS32 and DIF exports
-  skip patches without a file offset, x64dbg exports skip patches without a virtual
-  address, and DIF/x64dbg exports skip patches without known original bytes; the
-  number of skipped patches is reported.
+- IPS cannot address offsets above 16 MiB (use IPS32). An export skips the patches its
+  format cannot hold: IPS, IPS32 and DIF need a file offset, x64dbg needs a virtual
+  address, and DIF and x64dbg also need the original bytes. The number of skipped
+  patches is reported.
 - Changes in file size (inserted or removed bytes) are not handled.
 - Imported files are limited to 64 MiB, 500,000 records, 200,000 separate patches and
   64 MiB of patched bytes.
