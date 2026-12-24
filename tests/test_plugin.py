@@ -190,7 +190,7 @@ def test_toggle_group(sample):
     assert "no patch has a group yet" in error_texts()[-1]
     for addr in (0x401010, 0x401020):
         patch_here(sample, addr, flip(sample.view.read(addr, 1)))
-        bn.queue_answers("get_text_line_input", "日本語")
+        bn.queue_answers("get_text_line_input", "\u65e5\u672c\u8a9e")
         plugin.set_group_here(sample.view, addr)
     bn.queue_answers("get_choice_input", 0)
     plugin.toggle_group(sample.view)
@@ -477,7 +477,7 @@ def test_text_helpers():
     assert plugin._as_text(b"caf\xc3\xa9") == "café"
     assert plugin._as_text(b"\xff") == "�"
     assert plugin._as_text(5) == "5"
-    assert plugin._choice_label("日本 abc") == "?? abc"
+    assert plugin._choice_label("\u65e5\u672c abc") == "?? abc"
     assert plugin._plural(1, "patch", "es") == "1 patch" and plugin._plural(2, "byte") == "2 bytes"
 
 

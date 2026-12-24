@@ -700,7 +700,7 @@ class TestJSON:
 
     def test_round_trip_is_lossless(self):
         patches = [
-            Patch(0x401000, 0x400, b"\x74\x05", b"\xeb\x05", group="crack", note="ジャンプ", enabled=False),
+            Patch(0x401000, 0x400, b"\x74\x05", b"\xeb\x05", group="crack", note="\u30b8\u30e3\u30f3\u30d7", enabled=False),
             Patch(UNMAPPED, 0x1700, b"", b"\x00" * 5),
             Patch(0x403300, UNMAPPED, b"\x00", b"\x01", patch_id="custom-1"),
         ]

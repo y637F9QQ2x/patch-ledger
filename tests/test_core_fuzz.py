@@ -415,7 +415,7 @@ def test_mutated_stored_ledgers_load_and_reconcile_or_raise_only_parse_error():
 # ------------------------------------------------------------- hex user input
 
 HEX_ITERATIONS = 2500
-HEX_ALPHABET = "0123456789abcdefABCDEFxX\\ ,;:\t\n-gZéあ"
+HEX_ALPHABET = "0123456789abcdefABCDEFxX\\ ,;:\t\n-gZé\u3042"
 
 
 def _hex_text(rng: random.Random) -> str:
